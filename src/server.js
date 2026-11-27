@@ -2,6 +2,12 @@ require("dotenv").config();
 
 const express = require("express");
 const pool = require("./config/db");
+
+const cron = require("node-cron");
+
+const {
+    updateLeaseStatuses,
+} = require("./services/leaseLifecycleService");
 const sessionMiddleware = require("./config/session");
 const authRoutes = require("./routes/authRoutes");
 const requireRole = require("./middleware/requireRole");
@@ -16,13 +22,18 @@ const app = express();
 app.use(express.json());
 app.use(sessionMiddleware);
 app.use("/api/auth", authRoutes);
+
 app.use("/api/properties", propertyRoutes);
+
 app.use("/api/manager-invitations", managerInvitationRoutes);
-app.use("/api", unitRoutes);
+
 app.use("/api/tenant-invitations", tenantInvitationRoutes);
-app.use("/api/tenants", tenantRoutes);
 
 app.use("/api/leases", leaseRoutes);
+
+app.use("/api/tenants", tenantRoutes);
+
+app.use("/api", unitRoutes);
 // Home route
 app.get("/", (req, res) => {
     res.status(200).json({
@@ -72,6 +83,21 @@ app.get(
         });
     }
 );
+// Run lease lifecycle updates every day at midnight
+cron.schedule("0 0 * * *", async () => {
+    console.log("Running daily lease lifecycle update...");
+
+    try {
+        await updateLeaseStatuses();
+    } catch (error) {
+        console.error(
+            "Scheduled lease update failed:",
+            error.message
+        );
+    }
+});
+
+console.log("Lease lifecycle scheduler initialized.");
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
