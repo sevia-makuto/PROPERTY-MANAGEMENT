@@ -17,6 +17,7 @@ const unitRoutes = require("./routes/unitRoutes");
 const tenantInvitationRoutes = require("./routes/tenantInvitationRoutes");
 const tenantRoutes = require("./routes/tenantRoutes");
 const leaseRoutes = require("./routes/leaseRoutes");
+const paymentRoutes = require("./routes/paymentRoutes");
 const app = express();
 
 app.use(express.json());
@@ -31,7 +32,10 @@ app.use("/api/tenant-invitations", tenantInvitationRoutes);
 
 app.use("/api/leases", leaseRoutes);
 
+app.use("/api/payments", paymentRoutes);
+
 app.use("/api/tenants", tenantRoutes);
+
 
 app.use("/api", unitRoutes);
 // Home route

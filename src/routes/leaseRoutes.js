@@ -360,7 +360,6 @@ router.post(
     }
 );
 
-
 router.get(
     "/",
     requireAuth,
@@ -388,13 +387,16 @@ router.get(
                     l.id AS lease_id,
                     l.tenant_id,
                     l.unit_id,
-                   l.start_date::text AS start_date,
-                   l.end_date::text AS end_date,
+                    l.start_date::text AS start_date,
+                    l.end_date::text AS end_date,
                     l.monthly_rent,
                     l.deposit_amount,
                     l.status,
                     l.created_at,
                     l.updated_at,
+                    l.cancelled_at,
+                    l.cancelled_by,
+                    l.cancellation_reason,
 
                     u.full_name AS tenant_name,
                     u.email AS tenant_email,
@@ -462,9 +464,35 @@ router.get(
                 ]
             );
 
+            // Format timestamps for display in Kenya time (EAT)
+            const formattedLeases = result.rows.map((lease) => {
+                const formatTimestamp = (timestamp) => {
+                    if (!timestamp) {
+                        return null;
+                    }
+
+                    return new Intl.DateTimeFormat("en-GB", {
+                        timeZone: "Africa/Nairobi",
+                        day: "2-digit",
+                        month: "2-digit",
+                        year: "numeric",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                        hour12: true,
+                    }).format(new Date(timestamp));
+                };
+
+                return {
+                    ...lease,
+                    created_at: formatTimestamp(lease.created_at),
+                    updated_at: formatTimestamp(lease.updated_at),
+                    cancelled_at: formatTimestamp(lease.cancelled_at),
+                };
+            });
+
             return res.status(200).json({
-                count: result.rows.length,
-                leases: result.rows,
+                count: formattedLeases.length,
+                leases: formattedLeases,
             });
 
         } catch (error) {
@@ -476,6 +504,7 @@ router.get(
         }
     }
 );
+
 
 router.get(
     "/:id/history",
@@ -709,6 +738,9 @@ router.get(
                     l.status,
                     l.created_at,
                     l.updated_at,
+                    l.cancelled_at,
+                    l.cancelled_by,
+                    l.cancellation_reason,
 
                     u.full_name AS tenant_name,
                     u.email AS tenant_email,
