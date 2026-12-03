@@ -18,12 +18,14 @@ const tenantInvitationRoutes = require("./routes/tenantInvitationRoutes");
 const tenantRoutes = require("./routes/tenantRoutes");
 const leaseRoutes = require("./routes/leaseRoutes");
 const paymentRoutes = require("./routes/paymentRoutes");
+const tenantFinancialRoutes = require("./routes/tenantFinancialRoutes");
+const landlordFinancialRoutes = require("./routes/landlordFinancialRoutes");
 const app = express();
 
 app.use(express.json());
 app.use(sessionMiddleware);
 app.use("/api/auth", authRoutes);
-
+app.use("/api/landlord/financial", landlordFinancialRoutes);
 app.use("/api/properties", propertyRoutes);
 
 app.use("/api/manager-invitations", managerInvitationRoutes);
@@ -33,6 +35,8 @@ app.use("/api/tenant-invitations", tenantInvitationRoutes);
 app.use("/api/leases", leaseRoutes);
 
 app.use("/api/payments", paymentRoutes);
+
+app.use("/api/tenant/financial", tenantFinancialRoutes);
 
 app.use("/api/tenants", tenantRoutes);
 

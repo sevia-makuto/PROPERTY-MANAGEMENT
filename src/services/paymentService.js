@@ -1,6 +1,14 @@
 
 const pool = require("../config/db");
 
+const {
+    allocateConfirmedPaymentInTransaction
+} = require("./paymentAllocationService");
+
+const {
+    applyAvailableTenantCreditInTransaction
+} = require("./tenantCreditService");
+
 /**
  * Record a new pending payment for an authenticated tenant.
  */
@@ -13,14 +21,12 @@ async function recordPayment(paymentData, userId) {
     } = paymentData;
 
     const client = await pool.connect();
-
     let transactionStarted = false;
 
     try {
         await client.query("BEGIN");
         transactionStarted = true;
 
-        // Find and lock the tenant account.
         const tenantResult = await client.query(
             `
             SELECT
@@ -46,7 +52,6 @@ async function recordPayment(paymentData, userId) {
             throw error;
         }
 
-        // Find and lock the tenant-property association.
         const associationResult = await client.query(
             `
             SELECT
@@ -90,7 +95,6 @@ async function recordPayment(paymentData, userId) {
             throw error;
         }
 
-        // Insert the payment as pending.
         const paymentResult = await client.query(
             `
             INSERT INTO payments (
@@ -142,24 +146,20 @@ async function recordPayment(paymentData, userId) {
 }
 
 /**
- * Manually confirm a pending payment.
+ * Confirm a pending manual payment.
  *
- * Only the property's landlord or an actively assigned
- * property manager may confirm manual payments.
- *
- * M-Pesa payments must be confirmed through a validated
- * Safaricom callback instead.
+ * Confirmation, existing-credit application and new-payment
+ * allocation all happen in one database transaction.
  */
 async function confirmPayment(paymentId, userId) {
     const client = await pool.connect();
-
     let transactionStarted = false;
 
     try {
         await client.query("BEGIN");
         transactionStarted = true;
 
-        // 1. Verify the current user's account and role.
+        // 1. Verify the user's account and role.
         const userResult = await client.query(
             `
             SELECT id, role
@@ -214,7 +214,6 @@ async function confirmPayment(paymentId, userId) {
             throw error;
         }
 
-        // 3. Only pending payments can be confirmed.
         if (payment.status !== "pending") {
             const error = new Error(
                 "Only pending payments can be confirmed."
@@ -223,7 +222,7 @@ async function confirmPayment(paymentId, userId) {
             throw error;
         }
 
-        // 4. M-Pesa must use validated callback confirmation.
+        // 3. M-Pesa requires validated callback confirmation.
         if (payment.payment_method === "mpesa") {
             const error = new Error(
                 "M-Pesa payments can only be confirmed through a validated Safaricom callback."
@@ -232,7 +231,7 @@ async function confirmPayment(paymentId, userId) {
             throw error;
         }
 
-        // 5. Lock and retrieve the property.
+        // 4. Lock and retrieve the property.
         const propertyResult = await client.query(
             `
             SELECT id, landlord_id
@@ -253,9 +252,20 @@ async function confirmPayment(paymentId, userId) {
             throw error;
         }
 
-        // 6. Verify property ownership or active manager assignment.
+        // 5. Verify landlord ownership or active manager assignment.
         if (user.role === "landlord") {
-            if (property.landlord_id !== userId) {
+            const landlordResult = await client.query(
+                `
+                SELECT id
+                FROM landlord_profiles
+                WHERE id = $1
+                  AND user_id = $2
+                FOR SHARE
+                `,
+                [property.landlord_id, userId]
+            );
+
+            if (landlordResult.rowCount === 0) {
                 const error = new Error(
                     "You are not the owner of this property's payment."
                 );
@@ -276,7 +286,7 @@ async function confirmPayment(paymentId, userId) {
                 [userId, payment.property_id]
             );
 
-            if (managerResult.rows.length === 0) {
+            if (managerResult.rowCount === 0) {
                 const error = new Error(
                     "You do not have an active assignment to this property."
                 );
@@ -285,7 +295,7 @@ async function confirmPayment(paymentId, userId) {
             }
         }
 
-        // 7. Confirm the payment.
+        // 6. Confirm the payment.
         const confirmedResult = await client.query(
             `
             UPDATE payments
@@ -302,7 +312,26 @@ async function confirmPayment(paymentId, userId) {
 
         const confirmedPayment = confirmedResult.rows[0];
 
-        // 8. Commit the transaction.
+        // 7. Apply existing tenant credit before allocating new money.
+        const creditApplication =
+            await applyAvailableTenantCreditInTransaction(
+                client,
+                payment.property_tenant_id,
+                userId
+            );
+
+        // 8. Allocate the newly confirmed payment.
+        const allocation =
+            await allocateConfirmedPaymentInTransaction(
+                client,
+                paymentId
+            );
+
+        // 9. Include financial results in the response.
+        confirmedPayment.creditApplication = creditApplication;
+        confirmedPayment.allocation = allocation;
+
+        // 10. Commit all operations together.
         await client.query("COMMIT");
         transactionStarted = false;
 
