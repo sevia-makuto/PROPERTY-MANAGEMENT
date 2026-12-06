@@ -107,8 +107,15 @@ async function applyAvailableTenantCreditInTransaction(
         [propertyTenantId]
     );
 
-    // 3. Find positive overpayment credit entries.
-    // Lock them to prevent simultaneous consumption.
+    // 3. Find eligible original overpayment credits.
+    //
+    // Only confirmed and partially reversed payments are eligible.
+    // Fully reversed payments must never contribute available credit.
+    //
+    // Credit removals are recorded against a payment, not an individual
+    // source credit entry. We therefore retrieve the total removal for
+    // each payment and distribute it across that payment's source
+    // credits in FIFO order in step 4.
     const creditsResult = await client.query(
         `
         SELECT
@@ -133,14 +140,32 @@ async function applyAvailableTenantCreditInTransaction(
                 )
                 FROM credit_application_allocations caa
                 WHERE caa.source_credit_entry_id = tc.id
-            ) AS net_applied
+            ) AS net_applied,
+
+            (
+                SELECT COALESCE(
+                    SUM(-reversal_entry.amount),
+                    0
+                )
+                FROM tenant_credit_ledger reversal_entry
+                WHERE reversal_entry.property_tenant_id = tc.property_tenant_id
+                  AND reversal_entry.payment_id = tc.payment_id
+                  AND reversal_entry.transaction_type = 'reversal'
+                  AND reversal_entry.amount < 0
+                  AND reversal_entry.reversal_id IS NOT NULL
+            ) AS payment_credit_removed
 
         FROM tenant_credit_ledger tc
+
+        JOIN payments p
+            ON p.id = tc.payment_id
+           AND p.property_tenant_id = tc.property_tenant_id
 
         WHERE tc.property_tenant_id = $1
           AND tc.transaction_type = 'overpayment'
           AND tc.amount > 0
           AND tc.payment_id IS NOT NULL
+          AND p.status IN ('confirmed', 'partially_reversed')
 
         ORDER BY tc.created_at ASC, tc.id ASC
 
@@ -149,17 +174,48 @@ async function applyAvailableTenantCreditInTransaction(
         [propertyTenantId]
     );
 
-    // Track the remaining balance of each source credit entry.
+    // 4. Calculate available credit.
+    //
+    // A payment can have more than one source credit entry.
+    // Its total credit removals must only be deducted once.
+    // We distribute those removals across its source credits in FIFO order.
+    const remainingRemovalByPayment = new Map();
+
     const credits = creditsResult.rows.map(credit => {
         const originalAmount = toCents(credit.amount);
         const alreadyApplied = toCents(credit.net_applied);
+
+        const creditBeforeRemovals = Math.max(
+            0,
+            originalAmount - alreadyApplied
+        );
+
+        if (!remainingRemovalByPayment.has(credit.payment_id)) {
+            remainingRemovalByPayment.set(
+                credit.payment_id,
+                toCents(credit.payment_credit_removed)
+            );
+        }
+
+        const remainingPaymentRemoval =
+            remainingRemovalByPayment.get(credit.payment_id);
+
+        const creditRemoved = Math.min(
+            creditBeforeRemovals,
+            remainingPaymentRemoval
+        );
+
+        remainingRemovalByPayment.set(
+            credit.payment_id,
+            Math.max(0, remainingPaymentRemoval - creditRemoved)
+        );
 
         return {
             id: credit.id,
             paymentId: credit.payment_id,
             remaining: Math.max(
                 0,
-                originalAmount - alreadyApplied
+                creditBeforeRemovals - creditRemoved
             )
         };
     });
@@ -167,7 +223,7 @@ async function applyAvailableTenantCreditInTransaction(
     let totalCreditApplied = 0;
     const applications = [];
 
-    // 4. Apply the oldest available credit to the oldest outstanding rent.
+    // 5. Apply the oldest available credit to the oldest outstanding rent.
     for (const charge of chargesResult.rows) {
         const amountDue = toCents(charge.amount_due);
 
@@ -198,7 +254,7 @@ async function applyAvailableTenantCreditInTransaction(
                 credit.remaining
             );
 
-            // 5. Record the negative credit application in the ledger.
+            // 6. Record the negative credit application in the ledger.
             const applicationEntryResult = await client.query(
                 `
                 INSERT INTO tenant_credit_ledger (
@@ -233,7 +289,7 @@ async function applyAvailableTenantCreditInTransaction(
 
             const applicationEntry = applicationEntryResult.rows[0];
 
-            // 6. Link the original credit entry to its application.
+            // 7. Link the original credit entry to its application.
             const allocationResult = await client.query(
                 `
                 INSERT INTO credit_application_allocations (

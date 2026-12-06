@@ -26,7 +26,9 @@ function createError(message, statusCode = 400) {
  * 3. Reverse previously applied credit when necessary.
  * 4. Remove the credit restored by step 3.
  *
- * All operations use one database transaction.
+ * Transaction behavior:
+ * - Without a supplied client, this function manages its transaction.
+ * - With a supplied client, the caller manages its transaction.
  */
 async function reversePayment({
     paymentId,
@@ -34,6 +36,7 @@ async function reversePayment({
     amount,
     reason,
     externalReference = null,
+    transactionClient = null,
 }) {
     if (!paymentId || !userId) {
         throw createError("Payment ID and user ID are required.");
@@ -67,12 +70,18 @@ async function reversePayment({
         throw createError("Reversal amount must be at least KSh 0.01.");
     }
 
-    const client = await pool.connect();
+    // Use the supplied transaction client when available.
+    const client = transactionClient || await pool.connect();
+
+    // Only manage the transaction when this service owns the client.
+    const ownsTransaction = !transactionClient;
 
     try {
-        await client.query("BEGIN");
+        if (ownsTransaction) {
+            await client.query("BEGIN");
+        }
 
-        // 1. Confirm that the requesting user is an active landlord.
+        // 1. Confirm that the requesting user is a landlord.
         const landlordResult = await client.query(
             `
             SELECT id
@@ -124,6 +133,45 @@ async function reversePayment({
             );
         }
 
+        // 2.1 Lock the tenant-property association.
+        const associationResult = await client.query(
+            `
+            SELECT id
+            FROM property_tenants
+            WHERE id = $1
+            FOR UPDATE
+            `,
+            [payment.property_tenant_id]
+        );
+
+        if (associationResult.rowCount === 0) {
+            throw createError(
+                "Tenant-property association not found.",
+                404
+            );
+        }
+
+        // 3. Prevent reuse of an external reference.
+        if (externalReference && externalReference.trim()) {
+            const duplicateReferenceResult = await client.query(
+                `
+                SELECT id
+                FROM payment_reversals
+                WHERE payment_id = $1
+                  AND external_reference = $2
+                LIMIT 1
+                `,
+                [paymentId, externalReference.trim()]
+            );
+
+            if (duplicateReferenceResult.rowCount > 0) {
+                throw createError(
+                    "This external reference has already been used for a reversal on this payment.",
+                    409
+                );
+            }
+        }
+
         if (
             !["confirmed", "partially_reversed"].includes(
                 payment.status
@@ -137,7 +185,7 @@ async function reversePayment({
 
         const paymentCents = toCents(payment.amount);
 
-        // 3. Calculate how much has already been reversed.
+        // 4. Calculate how much has already been reversed.
         const previousReversalsResult = await client.query(
             `
             SELECT COALESCE(SUM(amount), 0) AS total_reversed
@@ -168,7 +216,7 @@ async function reversePayment({
             );
         }
 
-        // 4. Lock direct payment allocations and calculate
+        // 5. Lock direct payment allocations and calculate
         //    the amount that has not already been reversed.
         const allocationsResult = await client.query(
             `
@@ -201,7 +249,7 @@ async function reversePayment({
                 toCents(row.previously_reversed),
         }));
 
-        // 5. Lock the original overpayment credit entries.
+        // 6. Lock the original overpayment credit entries.
         const creditEntriesResult = await client.query(
             `
             SELECT id, amount
@@ -230,7 +278,7 @@ async function reversePayment({
         }
 
         if (sourceCreditIds.length > 0) {
-            // 6. Lock credit applications and calculate their
+            // 7. Lock credit applications and calculate their
             //    remaining amounts after previous reversals.
             const applicationsResult = await client.query(
                 `
@@ -238,7 +286,7 @@ async function reversePayment({
                     ca.id,
                     ca.source_credit_entry_id,
                     ca.amount_applied,
-                    ca.rent_charge_id,
+                    app.rent_charge_id,
                     COALESCE(
                         (
                             SELECT SUM(car.amount_reversed)
@@ -249,6 +297,8 @@ async function reversePayment({
                         0
                     ) AS previously_reversed
                 FROM credit_application_allocations ca
+                JOIN tenant_credit_ledger app
+                    ON app.id = ca.application_entry_id
                 WHERE ca.source_credit_entry_id = ANY($1::uuid[])
                   AND ca.property_tenant_id = $2
                   AND ca.source_payment_id = $3
@@ -277,7 +327,7 @@ async function reversePayment({
                 };
             });
 
-            // 7. Calculate credit already removed by previous
+            // 8. Calculate credit already removed by previous
             //    payment reversals.
             const removedCreditResult = await client.query(
                 `
@@ -305,8 +355,7 @@ async function reversePayment({
             0
         );
 
-        // 8. Insert the main reversal record.
-        //    Database triggers also validate the cumulative reversal.
+        // 9. Insert the main reversal record.
         const reversalResult = await client.query(
             `
             INSERT INTO payment_reversals (
@@ -340,7 +389,7 @@ async function reversePayment({
         const creditRemovals = [];
         const creditApplicationReversals = [];
 
-        // 9. Reverse direct payment allocations first.
+        // 10. Reverse direct payment allocations first.
         for (const allocation of allocations) {
             if (remainingToReverse <= 0) {
                 break;
@@ -381,7 +430,7 @@ async function reversePayment({
             remainingToReverse -= amountToReverse;
         }
 
-        // 10. Remove unused credit before reversing credit
+        // 11. Remove unused credit before reversing credit
         //     that has already been applied to rent.
         const unusedCreditToRemove = Math.min(
             remainingToReverse,
@@ -420,9 +469,7 @@ async function reversePayment({
             remainingToReverse -= unusedCreditToRemove;
         }
 
-        // 11. If the reversal is still not complete, reverse
-        //     previously applied credit and remove the restored
-        //     credit immediately.
+        // 12. Reverse previously applied credit if necessary.
         for (const application of applications) {
             if (remainingToReverse <= 0) {
                 break;
@@ -437,7 +484,7 @@ async function reversePayment({
                 application.remainingCents
             );
 
-            // First restore the credit application.
+            // Restore the credit application.
             const restorationResult = await client.query(
                 `
                 INSERT INTO tenant_credit_ledger (
@@ -492,8 +539,7 @@ async function reversePayment({
                 ]
             );
 
-            // The restored credit belongs to the reversed payment.
-            // Remove it so it cannot be spent again.
+            // Remove the restored credit so it cannot be spent again.
             await client.query(
                 `
                 INSERT INTO tenant_credit_ledger (
@@ -530,7 +576,7 @@ async function reversePayment({
             remainingToReverse -= amountToReverse;
         }
 
-        // 12. Every shilling in the requested reversal must
+        // 13. Every shilling in the requested reversal must
         //     be accounted for.
         if (remainingToReverse !== 0) {
             throw createError(
@@ -539,7 +585,7 @@ async function reversePayment({
             );
         }
 
-        // 13. Update payment status based on cumulative reversals.
+        // 14. Update payment status based on cumulative reversals.
         const totalReversedAfterThis =
             previouslyReversedCents + requestedCents;
 
@@ -557,7 +603,9 @@ async function reversePayment({
             [newPaymentStatus, paymentId]
         );
 
-        await client.query("COMMIT");
+        if (ownsTransaction) {
+            await client.query("COMMIT");
+        }
 
         return {
             success: true,
@@ -575,10 +623,15 @@ async function reversePayment({
             },
         };
     } catch (error) {
-        await client.query("ROLLBACK");
+        if (ownsTransaction) {
+            await client.query("ROLLBACK");
+        }
+
         throw error;
     } finally {
-        client.release();
+        if (ownsTransaction) {
+            client.release();
+        }
     }
 }
 

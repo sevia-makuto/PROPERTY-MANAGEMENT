@@ -9,30 +9,20 @@ const requireRole = require("../middleware/requireRole");
 
 const router = express.Router();
 
+// ============================================================
+// CREATE LEASE
+// ============================================================
+
 const createLeaseSchema = z.object({
     tenant_id: z.string().uuid(),
-
     unit_id: z.string().uuid(),
-
     start_date: z.iso.date(),
-
     end_date: z.iso.date().optional(),
-
-    monthly_rent: z.number()
-        .positive()
-        .finite(),
-
-    deposit_amount: z.number()
-        .nonnegative()
-        .finite()
-        .default(0),
-
+    monthly_rent: z.number().positive().finite(),
+    deposit_amount: z.number().nonnegative().finite().default(0),
 }).strict().refine(
     (data) => {
-        if (!data.end_date) {
-            return true;
-        }
-
+        if (!data.end_date) return true;
         return data.end_date > data.start_date;
     },
     {
@@ -46,8 +36,6 @@ router.post(
     requireAuth,
     requireRole("landlord", "property_manager", "platform_admin"),
     async (req, res) => {
-
-        // 1. Validate request body
         const validation = createLeaseSchema.safeParse(req.body);
 
         if (!validation.success) {
@@ -72,83 +60,65 @@ router.post(
         try {
             client = await pool.connect();
 
-            // 2. Start transaction
             await client.query("BEGIN");
             transactionStarted = true;
 
-            // 3. Find and lock the property and unit.
-            // Also verify that the logged-in user can manage this property.
+            // Find and lock the property and unit.
+            // Verify that the logged-in user can manage the property.
 
             let propertyQuery;
             let propertyValues;
 
             if (req.session.role === "landlord") {
-
                 propertyQuery = `
                     SELECT
                         p.id AS property_id,
                         p.is_active AS property_active,
                         u.id AS unit_id,
                         u.status AS unit_status
-
                     FROM properties p
-
                     JOIN landlord_profiles lp
                         ON lp.id = p.landlord_id
-
                     JOIN units u
                         ON u.property_id = p.id
-
                     WHERE u.id = $1
                     AND lp.user_id = $2
-
                     FOR UPDATE OF p, u
                 `;
 
                 propertyValues = [unit_id, req.session.userId];
 
             } else if (req.session.role === "property_manager") {
-
                 propertyQuery = `
                     SELECT
                         p.id AS property_id,
                         p.is_active AS property_active,
                         u.id AS unit_id,
                         u.status AS unit_status
-
                     FROM properties p
-
                     JOIN property_managers pm
                         ON pm.property_id = p.id
-
                     JOIN units u
                         ON u.property_id = p.id
-
                     WHERE u.id = $1
                     AND pm.manager_user_id = $2
                     AND pm.revoked_at IS NULL
-
                     FOR UPDATE OF p, u, pm
                 `;
 
                 propertyValues = [unit_id, req.session.userId];
 
             } else {
-
                 propertyQuery = `
                     SELECT
                         p.id AS property_id,
                         p.is_active AS property_active,
                         u.id AS unit_id,
                         u.status AS unit_status
-
                     FROM properties p
-
                     JOIN units u
                         ON u.property_id = p.id
-
                     WHERE u.id = $1
-
                     FOR UPDATE OF p, u
                 `;
 
@@ -171,7 +141,6 @@ router.post(
                 });
             }
 
-            // 4. Check property status
             if (!property.property_active) {
                 await client.query("ROLLBACK");
                 transactionStarted = false;
@@ -181,7 +150,6 @@ router.post(
                 });
             }
 
-            // 5. Check unit status
             if (property.unit_status !== "active") {
                 await client.query("ROLLBACK");
                 transactionStarted = false;
@@ -191,7 +159,8 @@ router.post(
                 });
             }
 
-            // 6. Lock and verify tenant account
+            // Verify tenant account.
+
             const tenantResult = await client.query(
                 `
                 SELECT
@@ -199,14 +168,10 @@ router.post(
                     tp.user_id,
                     u.role,
                     u.is_active
-
                 FROM tenant_profiles tp
-
                 JOIN users u
                     ON u.id = tp.user_id
-
                 WHERE tp.id = $1
-
                 FOR UPDATE OF tp, u
                 `,
                 [tenant_id]
@@ -232,7 +197,8 @@ router.post(
                 });
             }
 
-            // 7. Lock and verify tenant's property association
+            // Verify the tenant's active association with this property.
+
             const associationResult = await client.query(
                 `
                 SELECT id, status
@@ -258,7 +224,8 @@ router.post(
                 });
             }
 
-            // 8. Determine lease status on the server
+            // Determine lease status using the database date.
+
             const dateResult = await client.query(
                 `SELECT $1::date > CURRENT_DATE AS is_future`,
                 [start_date]
@@ -268,24 +235,30 @@ router.post(
                 ? "scheduled"
                 : "active";
 
-            // 9. Create the lease
+            // Create the lease.
+            // IMPORTANT: Save property_id and property_tenant_id as well.
+
             const leaseResult = await client.query(
                 `
                 INSERT INTO leases (
                     tenant_id,
                     unit_id,
+                    property_id,
+                    property_tenant_id,
                     start_date,
                     end_date,
                     monthly_rent,
                     deposit_amount,
                     status
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 
                 RETURNING
                     id,
                     tenant_id,
                     unit_id,
+                    property_id,
+                    property_tenant_id,
                     start_date::text AS start_date,
                     end_date::text AS end_date,
                     monthly_rent,
@@ -296,6 +269,8 @@ router.post(
                 [
                     tenant_id,
                     unit_id,
+                    property.property_id,
+                    association.id,
                     start_date,
                     end_date || null,
                     monthly_rent,
@@ -304,7 +279,6 @@ router.post(
                 ]
             );
 
-            // 10. Commit transaction
             await client.query("COMMIT");
             transactionStarted = false;
 
@@ -314,8 +288,6 @@ router.post(
             });
 
         } catch (error) {
-
-            // 11. Safely rollback only if transaction started
             if (client && transactionStarted) {
                 try {
                     await client.query("ROLLBACK");
@@ -329,19 +301,14 @@ router.post(
                 transactionStarted = false;
             }
 
-            console.error(
-                "Create lease error:",
-                error.message
-            );
+            console.error("Create lease error:", error.message);
 
-            // PostgreSQL exclusion constraint violation
             if (error.code === "23P01") {
                 return res.status(409).json({
                     message: "This unit already has an overlapping active or scheduled lease.",
                 });
             }
 
-            // Database check constraint violation
             if (error.code === "23514") {
                 return res.status(400).json({
                     message: "Lease information violates a database constraint.",
@@ -359,6 +326,10 @@ router.post(
         }
     }
 );
+
+// ============================================================
+// GET ALL LEASES
+// ============================================================
 
 router.get(
     "/",
@@ -383,7 +354,8 @@ router.get(
 
         try {
             const result = await pool.query(
-                `SELECT
+                `
+                SELECT
                     l.id AS lease_id,
                     l.tenant_id,
                     l.unit_id,
@@ -456,7 +428,8 @@ router.get(
                         OR l.status = $3
                     )
 
-                ORDER BY l.start_date DESC, l.created_at DESC`,
+                ORDER BY l.start_date DESC, l.created_at DESC
+                `,
                 [
                     req.session.role,
                     req.session.userId,
@@ -464,12 +437,9 @@ router.get(
                 ]
             );
 
-            // Format timestamps for display in Kenya time (EAT)
             const formattedLeases = result.rows.map((lease) => {
                 const formatTimestamp = (timestamp) => {
-                    if (!timestamp) {
-                        return null;
-                    }
+                    if (!timestamp) return null;
 
                     return new Intl.DateTimeFormat("en-GB", {
                         timeZone: "Africa/Nairobi",
@@ -505,6 +475,9 @@ router.get(
     }
 );
 
+// ============================================================
+// GET LEASE HISTORY
+// ============================================================
 
 router.get(
     "/:id/history",
@@ -513,7 +486,6 @@ router.get(
     async (req, res) => {
         const leaseId = req.params.id;
 
-        // 1. Validate lease ID
         if (!z.uuid().safeParse(leaseId).success) {
             return res.status(400).json({
                 message: "Invalid lease ID.",
@@ -521,21 +493,21 @@ router.get(
         }
 
         try {
-            // 2. Check authorization BEFORE retrieving lease history
             const accessResult = await pool.query(
-                `SELECT 1
-                 FROM leases l
+                `
+                SELECT 1
+                FROM leases l
 
-                 JOIN units un
+                JOIN units un
                     ON un.id = l.unit_id
 
-                 JOIN properties p
+                JOIN properties p
                     ON p.id = un.property_id
 
-                 JOIN tenant_profiles tp
+                JOIN tenant_profiles tp
                     ON tp.id = l.tenant_id
 
-                 WHERE l.id = (
+                WHERE l.id = (
                     WITH RECURSIVE ancestors AS (
                         SELECT id, renewal_of_lease_id
                         FROM leases
@@ -552,9 +524,9 @@ router.get(
                     FROM ancestors
                     WHERE renewal_of_lease_id IS NULL
                     LIMIT 1
-                 )
+                )
 
-                 AND (
+                AND (
                     $2 = 'platform_admin'
 
                     OR (
@@ -582,7 +554,8 @@ router.get(
                         $2 = 'tenant'
                         AND tp.user_id = $3
                     )
-                 )`,
+                )
+                `,
                 [
                     leaseId,
                     req.session.role,
@@ -590,18 +563,15 @@ router.get(
                 ]
             );
 
-            // 3. Stop if the user is not authorized
             if (accessResult.rows.length === 0) {
                 return res.status(404).json({
                     message: "Lease history not found.",
                 });
             }
 
-            // 4. Retrieve lease history only after authorization succeeds
             const result = await pool.query(
-                `WITH RECURSIVE ancestors AS (
-
-                    -- Start with the requested lease
+                `
+                WITH RECURSIVE ancestors AS (
                     SELECT
                         id,
                         renewal_of_lease_id,
@@ -611,7 +581,6 @@ router.get(
 
                     UNION ALL
 
-                    -- Walk backwards to find previous leases
                     SELECT
                         previous.id,
                         previous.renewal_of_lease_id,
@@ -622,8 +591,6 @@ router.get(
                 ),
 
                 root_lease AS (
-
-                    -- Find the original lease
                     SELECT id
                     FROM ancestors
                     ORDER BY depth DESC
@@ -631,8 +598,6 @@ router.get(
                 ),
 
                 lease_history AS (
-
-                    -- Start with the original lease
                     SELECT
                         l.*,
                         0 AS renewal_level
@@ -642,7 +607,6 @@ router.get(
 
                     UNION ALL
 
-                    -- Follow all renewals forward
                     SELECT
                         next_lease.*,
                         previous_lease.renewal_level + 1
@@ -651,7 +615,6 @@ router.get(
                         ON next_lease.renewal_of_lease_id = previous_lease.id
                 )
 
-                -- Return lease history with related information
                 SELECT
                     lh.id AS lease_id,
                     lh.renewal_of_lease_id,
@@ -687,11 +650,11 @@ router.get(
                 JOIN properties p
                     ON p.id = un.property_id
 
-                ORDER BY lh.renewal_level ASC`,
+                ORDER BY lh.renewal_level ASC
+                `,
                 [leaseId]
             );
 
-            // 5. Return the complete history
             return res.status(200).json({
                 message: "Lease history retrieved successfully.",
                 requested_lease_id: leaseId,
@@ -709,6 +672,9 @@ router.get(
     }
 );
 
+// ============================================================
+// GET SINGLE LEASE
+// ============================================================
 
 router.get(
     "/:id",
@@ -717,7 +683,6 @@ router.get(
     async (req, res) => {
         const leaseId = req.params.id;
 
-        // 1. Validate lease ID
         if (!z.uuid().safeParse(leaseId).success) {
             return res.status(400).json({
                 message: "Invalid lease ID.",
@@ -725,9 +690,9 @@ router.get(
         }
 
         try {
-            // 2. Retrieve lease with authorization checks
             const result = await pool.query(
-                `SELECT
+                `
+                SELECT
                     l.id AS lease_id,
                     l.tenant_id,
                     l.unit_id,
@@ -795,7 +760,8 @@ router.get(
                         $2 = 'tenant'
                         AND tp.user_id = $3
                     )
-                )`,
+                )
+                `,
                 [
                     leaseId,
                     req.session.role,
@@ -803,14 +769,12 @@ router.get(
                 ]
             );
 
-            // 3. Check whether the lease exists and is accessible
             if (result.rows.length === 0) {
                 return res.status(404).json({
                     message: "Lease not found.",
                 });
             }
 
-            // 4. Return lease
             return res.status(200).json({
                 lease: result.rows[0],
             });
@@ -825,16 +789,15 @@ router.get(
     }
 );
 
+// ============================================================
+// UPDATE SCHEDULED LEASE
+// ============================================================
 
 const updateLeaseSchema = z.object({
     start_date: z.iso.date().optional(),
-
     end_date: z.iso.date().nullable().optional(),
-
     monthly_rent: z.number().positive().finite().optional(),
-
     deposit_amount: z.number().nonnegative().finite().optional(),
-
 }).strict().refine(
     (data) => Object.keys(data).length > 0,
     {
@@ -849,14 +812,12 @@ router.patch(
     async (req, res) => {
         const leaseId = req.params.id;
 
-        // 1. Validate lease ID
         if (!z.uuid().safeParse(leaseId).success) {
             return res.status(400).json({
                 message: "Invalid lease ID.",
             });
         }
 
-        // 2. Validate request body
         const validation = updateLeaseSchema.safeParse(req.body);
 
         if (!validation.success) {
@@ -872,26 +833,26 @@ router.patch(
         let transactionStarted = false;
 
         try {
-            // 3. Start transaction
             await client.query("BEGIN");
             transactionStarted = true;
 
-            // 4. Lock the lease and its related property
             const leaseResult = await client.query(
-                `SELECT
+                `
+                SELECT
                     l.*,
                     l.start_date::text AS start_date_text,
                     l.end_date::text AS end_date_text,
                     p.id AS property_id,
                     p.landlord_id,
                     p.is_active AS property_active
-                 FROM leases l
-                 JOIN units un
+                FROM leases l
+                JOIN units un
                     ON un.id = l.unit_id
-                 JOIN properties p
+                JOIN properties p
                     ON p.id = un.property_id
-                 WHERE l.id = $1
-                 FOR UPDATE OF l, p`,
+                WHERE l.id = $1
+                FOR UPDATE OF l, p
+                `,
                 [leaseId]
             );
 
@@ -906,14 +867,18 @@ router.patch(
 
             const lease = leaseResult.rows[0];
 
-            // 5. Verify landlord ownership
             if (req.session.role === "landlord") {
                 const ownership = await client.query(
-                    `SELECT 1
-                     FROM landlord_profiles
-                     WHERE user_id = $1
-                     AND id = $2`,
-                    [req.session.userId, lease.landlord_id]
+                    `
+                    SELECT 1
+                    FROM landlord_profiles
+                    WHERE user_id = $1
+                    AND id = $2
+                    `,
+                    [
+                        req.session.userId,
+                        lease.landlord_id,
+                    ]
                 );
 
                 if (ownership.rows.length === 0) {
@@ -926,7 +891,6 @@ router.patch(
                 }
             }
 
-            // 6. Only scheduled leases can be edited
             if (lease.status !== "scheduled") {
                 await client.query("ROLLBACK");
                 transactionStarted = false;
@@ -936,8 +900,6 @@ router.patch(
                 });
             }
 
-            // 7. Calculate the new values.
-            // Dates are consistently handled as YYYY-MM-DD strings.
             const startDate = updates.start_date ?? lease.start_date_text;
 
             const endDate = updates.end_date !== undefined
@@ -949,7 +911,6 @@ router.patch(
             const depositAmount = updates.deposit_amount
                 ?? lease.deposit_amount;
 
-            // 8. Validate date relationship
             if (endDate !== null && endDate <= startDate) {
                 await client.query("ROLLBACK");
                 transactionStarted = false;
@@ -959,7 +920,6 @@ router.patch(
                 });
             }
 
-            // 9. A scheduled lease cannot start in the past
             const dateCheck = await client.query(
                 `SELECT $1::date >= CURRENT_DATE AS valid_start_date`,
                 [startDate]
@@ -974,17 +934,17 @@ router.patch(
                 });
             }
 
-            // 10. Update the lease
             const result = await client.query(
-                `UPDATE leases
-                 SET
+                `
+                UPDATE leases
+                SET
                     start_date = $1,
                     end_date = $2,
                     monthly_rent = $3,
                     deposit_amount = $4,
                     updated_at = NOW()
-                 WHERE id = $5
-                 RETURNING
+                WHERE id = $5
+                RETURNING
                     id,
                     tenant_id,
                     unit_id,
@@ -995,7 +955,8 @@ router.patch(
                     status,
                     renewal_of_lease_id,
                     created_at,
-                    updated_at`,
+                    updated_at
+                `,
                 [
                     startDate,
                     endDate,
@@ -1005,7 +966,6 @@ router.patch(
                 ]
             );
 
-            // 11. Commit transaction
             await client.query("COMMIT");
             transactionStarted = false;
 
@@ -1028,14 +988,12 @@ router.patch(
                 transactionStarted = false;
             }
 
-            // Prevent overlapping leases
             if (error.code === "23P01") {
                 return res.status(409).json({
                     message: "This update creates an overlapping lease.",
                 });
             }
 
-            // Invalid lease dates or other check constraint violation
             if (error.code === "23514") {
                 return res.status(400).json({
                     message: "Invalid lease dates or information.",
@@ -1054,18 +1012,14 @@ router.patch(
     }
 );
 
+// ============================================================
+// RENEW LEASE
+// ============================================================
+
 const renewLeaseSchema = z.object({
     end_date: z.iso.date(),
-
-    monthly_rent: z.number()
-        .positive()
-        .finite(),
-
-    deposit_amount: z.number()
-        .nonnegative()
-        .finite()
-        .default(0),
-
+    monthly_rent: z.number().positive().finite(),
+    deposit_amount: z.number().nonnegative().finite().default(0),
 }).strict();
 
 router.post(
@@ -1075,14 +1029,12 @@ router.post(
     async (req, res) => {
         const previousLeaseId = req.params.id;
 
-        // 1. Validate lease ID
         if (!z.uuid().safeParse(previousLeaseId).success) {
             return res.status(400).json({
                 message: "Invalid lease ID.",
             });
         }
 
-        // 2. Validate request body
         const validation = renewLeaseSchema.safeParse(req.body);
 
         if (!validation.success) {
@@ -1098,23 +1050,23 @@ router.post(
         let transactionStarted = false;
 
         try {
-            // 3. Start transaction
             await client.query("BEGIN");
             transactionStarted = true;
 
-            // 4. Find and lock the previous lease
             const leaseResult = await client.query(
-                `SELECT
+                `
+                SELECT
                     l.*,
                     l.end_date::text AS end_date_text,
                     p.landlord_id
-                 FROM leases l
-                 JOIN units un
+                FROM leases l
+                JOIN units un
                     ON un.id = l.unit_id
-                 JOIN properties p
+                JOIN properties p
                     ON p.id = un.property_id
-                 WHERE l.id = $1
-                 FOR UPDATE OF l, p`,
+                WHERE l.id = $1
+                FOR UPDATE OF l, p
+                `,
                 [previousLeaseId]
             );
 
@@ -1129,13 +1081,14 @@ router.post(
 
             const previousLease = leaseResult.rows[0];
 
-            // 5. Verify landlord ownership
             if (req.session.role === "landlord") {
                 const ownership = await client.query(
-                    `SELECT 1
-                     FROM landlord_profiles
-                     WHERE user_id = $1
-                     AND id = $2`,
+                    `
+                    SELECT 1
+                    FROM landlord_profiles
+                    WHERE user_id = $1
+                    AND id = $2
+                    `,
                     [
                         req.session.userId,
                         previousLease.landlord_id,
@@ -1152,7 +1105,6 @@ router.post(
                 }
             }
 
-            // 6. Only active leases can be renewed
             if (previousLease.status !== "active") {
                 await client.query("ROLLBACK");
                 transactionStarted = false;
@@ -1162,7 +1114,6 @@ router.post(
                 });
             }
 
-            // 7. Previous lease must have a future end date
             const startDate = previousLease.end_date_text;
 
             if (startDate === null) {
@@ -1175,8 +1126,7 @@ router.post(
             }
 
             const dateCheck = await client.query(
-                `SELECT
-                    $1::date > CURRENT_DATE AS has_future_end_date`,
+                `SELECT $1::date > CURRENT_DATE AS has_future_end_date`,
                 [startDate]
             );
 
@@ -1189,8 +1139,6 @@ router.post(
                 });
             }
 
-            // 8. Validate new lease end date
-            // Both values are YYYY-MM-DD strings.
             if (end_date <= startDate) {
                 await client.query("ROLLBACK");
                 transactionStarted = false;
@@ -1200,9 +1148,9 @@ router.post(
                 });
             }
 
-            // 9. Create the renewed lease
             const renewalResult = await client.query(
-                `INSERT INTO leases (
+                `
+                INSERT INTO leases (
                     tenant_id,
                     unit_id,
                     start_date,
@@ -1212,9 +1160,8 @@ router.post(
                     status,
                     renewal_of_lease_id
                 )
-                VALUES (
-                    $1, $2, $3, $4, $5, $6, 'scheduled', $7
-                )
+                VALUES ($1, $2, $3, $4, $5, $6, 'scheduled', $7)
+
                 RETURNING
                     id,
                     tenant_id,
@@ -1226,7 +1173,8 @@ router.post(
                     status,
                     renewal_of_lease_id,
                     created_at,
-                    updated_at`,
+                    updated_at
+                `,
                 [
                     previousLease.tenant_id,
                     previousLease.unit_id,
@@ -1238,7 +1186,6 @@ router.post(
                 ]
             );
 
-            // 10. Commit transaction
             await client.query("COMMIT");
             transactionStarted = false;
 
@@ -1253,13 +1200,15 @@ router.post(
                 try {
                     await client.query("ROLLBACK");
                 } catch (rollbackError) {
-                    console.error("Renew lease rollback error:", rollbackError.message);
+                    console.error(
+                        "Renew lease rollback error:",
+                        rollbackError.message
+                    );
                 }
 
                 transactionStarted = false;
             }
 
-            // Duplicate renewal
             if (
                 error.code === "23505" &&
                 error.constraint === "leases_renewal_of_lease_id_key"
@@ -1269,14 +1218,12 @@ router.post(
                 });
             }
 
-            // Overlapping lease
             if (error.code === "23P01") {
                 return res.status(409).json({
                     message: "The renewed lease overlaps another active or scheduled lease.",
                 });
             }
 
-            // Invalid lease dates or check constraint violation
             if (error.code === "23514") {
                 return res.status(400).json({
                     message: "Invalid lease dates or renewal information.",
@@ -1295,6 +1242,9 @@ router.post(
     }
 );
 
+// ============================================================
+// CANCEL SCHEDULED LEASE
+// ============================================================
 
 router.patch(
     "/:id/cancel",
@@ -1307,14 +1257,12 @@ router.patch(
             reason: z.string().trim().min(5).max(500),
         }).strict();
 
-        // 1. Validate lease ID
         if (!z.uuid().safeParse(leaseId).success) {
             return res.status(400).json({
                 message: "Invalid lease ID.",
             });
         }
 
-        // 2. Validate cancellation reason
         const validation = cancellationSchema.safeParse(req.body);
 
         if (!validation.success) {
@@ -1330,22 +1278,22 @@ router.patch(
         try {
             client = await pool.connect();
 
-            // 3. Start transaction
             await client.query("BEGIN");
             transactionStarted = true;
 
-            // 4. Lock lease and property
             const leaseResult = await client.query(
-                `SELECT
+                `
+                SELECT
                     l.*,
                     p.landlord_id
-                 FROM leases l
-                 JOIN units un
+                FROM leases l
+                JOIN units un
                     ON un.id = l.unit_id
-                 JOIN properties p
+                JOIN properties p
                     ON p.id = un.property_id
-                 WHERE l.id = $1
-                 FOR UPDATE OF l, p`,
+                WHERE l.id = $1
+                FOR UPDATE OF l, p
+                `,
                 [leaseId]
             );
 
@@ -1360,14 +1308,18 @@ router.patch(
 
             const lease = leaseResult.rows[0];
 
-            // 5. Verify landlord ownership
             if (req.session.role === "landlord") {
                 const ownership = await client.query(
-                    `SELECT 1
-                     FROM landlord_profiles
-                     WHERE user_id = $1
-                     AND id = $2`,
-                    [req.session.userId, lease.landlord_id]
+                    `
+                    SELECT 1
+                    FROM landlord_profiles
+                    WHERE user_id = $1
+                    AND id = $2
+                    `,
+                    [
+                        req.session.userId,
+                        lease.landlord_id,
+                    ]
                 );
 
                 if (ownership.rows.length === 0) {
@@ -1380,7 +1332,6 @@ router.patch(
                 }
             }
 
-            // 6. Only scheduled leases can be cancelled
             if (lease.status !== "scheduled") {
                 await client.query("ROLLBACK");
                 transactionStarted = false;
@@ -1390,17 +1341,17 @@ router.patch(
                 });
             }
 
-            // 7. Cancel lease without deleting its history
             const result = await client.query(
-                `UPDATE leases
-                 SET
+                `
+                UPDATE leases
+                SET
                     status = 'cancelled',
                     cancelled_at = NOW(),
                     cancelled_by = $1,
                     cancellation_reason = $2,
                     updated_at = NOW()
-                 WHERE id = $3
-                 RETURNING
+                WHERE id = $3
+                RETURNING
                     id,
                     tenant_id,
                     unit_id,
@@ -1414,7 +1365,8 @@ router.patch(
                     cancelled_by,
                     cancellation_reason,
                     created_at,
-                    updated_at`,
+                    updated_at
+                `,
                 [
                     req.session.userId,
                     validation.data.reason,
@@ -1422,7 +1374,6 @@ router.patch(
                 ]
             );
 
-            // 8. Commit transaction
             await client.query("COMMIT");
             transactionStarted = false;
 
@@ -1445,10 +1396,7 @@ router.patch(
                 transactionStarted = false;
             }
 
-            console.error(
-                "Cancel lease error:",
-                error.message
-            );
+            console.error("Cancel lease error:", error.message);
 
             return res.status(500).json({
                 message: "Failed to cancel lease.",
