@@ -2,19 +2,25 @@
 require("dotenv").config();
 
 const express = require("express");
+const cors = require("cors");
 const pool = require("./config/db");
-
 const cron = require("node-cron");
+const helmet = require("helmet");
 
 const {
     updateLeaseStatuses,
 } = require("./services/leaseLifecycleService");
 
-const {
-    reconcileMpesaTransactions,
-} = require("./services/mpesaReconciliationService");
-
 const sessionMiddleware = require("./config/session");
+
+const {
+    generateToken,
+    csrfSynchronisedProtection,
+} = require("./middleware/csrfProtection");
+
+const {
+    generalApiLimiter,
+} = require("./middleware/rateLimiters");
 
 const authRoutes = require("./routes/authRoutes");
 const requireRole = require("./middleware/requireRole");
@@ -35,17 +41,87 @@ const mpesaCallbackRoutes = require("./routes/mpesaCallbackRoutes");
 
 const app = express();
 
-// Parse incoming JSON requests.
+// ==========================================
+// CORS CONFIGURATION
+// ==========================================
+
+const FRONTEND_URL = process.env.FRONTEND_URL;
+
+if (!FRONTEND_URL) {
+    throw new Error("FRONTEND_URL is missing from .env");
+}
+
+app.use(helmet());
+
+app.use(
+    cors({
+        origin: FRONTEND_URL,
+        credentials: true,
+    })
+);
+
+// ==========================================
+// REQUEST BODY PARSING
+// ==========================================
+
 app.use(express.json());
 
-// M-Pesa callback is public.
-// It must be mounted before session middleware.
+// ==========================================
+// PUBLIC M-PESA CALLBACK
+// ==========================================
+
 app.use("/api/mpesa", mpesaCallbackRoutes);
 
-// Session middleware for normal application routes.
+// ==========================================
+// GENERAL API RATE LIMITING
+// ==========================================
+
+app.use("/api", generalApiLimiter);
+
+// ==========================================
+// SESSION MIDDLEWARE
+// ==========================================
+
 app.use(sessionMiddleware);
 
-// Application routes.
+// ==========================================
+// CSRF TOKEN ENDPOINT
+// ==========================================
+
+app.get("/api/auth/csrf-token", (req, res) => {
+    const csrfToken = generateToken(req);
+
+    return res.status(200).json({
+        message: "CSRF token generated successfully",
+        csrfToken,
+    });
+});
+
+// ==========================================
+// CSRF PROTECTION
+// ==========================================
+
+app.use((req, res, next) => {
+    csrfSynchronisedProtection(req, res, (error) => {
+        if (error) {
+            if (error.code === "EBADCSRFTOKEN") {
+                return res.status(403).json({
+                    message: "Invalid or missing CSRF token",
+                    code: "EBADCSRFTOKEN",
+                });
+            }
+
+            return next(error);
+        }
+
+        return next();
+    });
+});
+
+// ==========================================
+// APPLICATION ROUTES
+// ==========================================
+
 app.use("/api/auth", authRoutes);
 
 app.use("/api/landlord/financial", landlordFinancialRoutes);
@@ -64,18 +140,26 @@ app.use("/api/tenant/financial", tenantFinancialRoutes);
 
 app.use("/api/payment-reversals", paymentReversalRoutes);
 
-app.use("/api/tenants", tenantRoutes);
+// Tenant routes
+app.use("/api", tenantRoutes);
 
+// Unit routes
 app.use("/api", unitRoutes);
 
-// Home route.
+// ==========================================
+// HOME ROUTE
+// ==========================================
+
 app.get("/", (req, res) => {
     res.status(200).json({
         message: "Manageasy API is running successfully",
     });
 });
 
-// Database test route.
+// ==========================================
+// DATABASE TEST ROUTE
+// ==========================================
+
 app.get("/db-test", async (req, res) => {
     try {
         const result = await pool.query(`
@@ -98,7 +182,10 @@ app.get("/db-test", async (req, res) => {
     }
 });
 
-// Session test route.
+// ==========================================
+// SESSION TEST ROUTE
+// ==========================================
+
 app.get("/session-test", (req, res) => {
     if (!req.session.visits) {
         req.session.visits = 0;
@@ -112,7 +199,10 @@ app.get("/session-test", (req, res) => {
     });
 });
 
-// Landlord access test route.
+// ==========================================
+// LANDLORD ACCESS TEST ROUTE
+// ==========================================
+
 app.get(
     "/api/test/landlord",
     requireRole("landlord"),
@@ -123,7 +213,10 @@ app.get(
     }
 );
 
-// Run lease lifecycle updates every day at midnight.
+// ==========================================
+// LEASE LIFECYCLE SCHEDULER
+// ==========================================
+
 cron.schedule("0 0 * * *", async () => {
     console.log("Running daily lease lifecycle update...");
 
@@ -139,21 +232,11 @@ cron.schedule("0 0 * * *", async () => {
 });
 
 console.log("Lease lifecycle scheduler initialized.");
-// Reconcile unresolved M-Pesa transactions every minute.
-cron.schedule("* * * * *", async () => {
-    console.log("Running M-Pesa transaction reconciliation...");
 
-    try {
-        await reconcileMpesaTransactions();
-    } catch (error) {
-        console.error(
-            "Scheduled M-Pesa reconciliation failed:",
-            error.message
-        );
-    }
-});
+// ==========================================
+// START SERVER
+// ==========================================
 
-console.log("M-Pesa reconciliation scheduler initialized.");
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {

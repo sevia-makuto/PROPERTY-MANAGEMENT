@@ -7,7 +7,6 @@ const {
 
 const router = express.Router();
 
-// POST /api/mpesa/callback
 router.post("/callback", async (req, res) => {
     try {
         const result = await processMpesaCallback(req.body);
@@ -15,19 +14,15 @@ router.post("/callback", async (req, res) => {
         console.log("M-Pesa callback processed:", {
             status: result.status,
             duplicate: result.duplicate,
-            paymentId: result.paymentId || null,
+            paymentId: result.paymentId,
         });
 
         return res.status(200).json({
             ResultCode: 0,
             ResultDesc: "Accepted",
         });
-
     } catch (error) {
-        console.error("M-Pesa callback processing failed:", {
-            message: error.message,
-            statusCode: error.statusCode || 500,
-        });
+        console.error("M-Pesa callback processing failed:", error.message);
 
         return res.status(error.statusCode || 500).json({
             ResultCode: 1,

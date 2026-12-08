@@ -1,3 +1,29 @@
 4ee07852-63ae-45ee-a4b1-bb3afaca9c73 - properties
 
 33952aef-fa84-4d2f-a7e3-8f7980168e1b-units
+
+
+{
+  "message": "CSRF token generated successfully",
+  "csrfToken": "e08b56d24a1ea08565d34de5680307bd65bc18b0f0307b5239032fc6cc8fb033eadb0e661cf45142d96a66101e099f7c45d9a6410455831aec96d9b43117fca24b3bb229da046f393072ba15e00bbd4099f2a7ddd708ce9f3eb6456b286dc16b600141a7512f670e2738bc0fb1061f57f1c7acdb714aca8d47c0b350bdd3e3df"
+}
+
+{
+  "message": "CSRF token generated successfully",
+  "csrfToken": "a7071faabd199384228bc29e0d67a005817a81c76f4593dcbdf09742ee1907df3643f23d50f048d48c32d7826925a9c8504139dbad0fab6bdb8f59ff8ce69da5891b8d03e7e0e357dc7a65b37b8598c2ff36f4cbe311cf3359e0a3a7ce2bd5f8734816ddf0cd5f925c4c622cb0430d3a0d828ca0f560da189b114e6fef36c4af"
+}
+
+{
+  "message": "Tenant invitation created successfully",
+  "invitation": {
+    "id": "0d5660c8-01c6-4240-bbe3-8242c70e73b8",
+    "property_id": "4ee07852-63ae-45ee-a4b1-bb3afaca9c73",
+    "invited_email": "namuyerobai@gmail.com",
+    "status": "pending",
+    "expires_at": "2026-12-08T20:26:56.561Z",
+    "created_at": "2026-12-07T20:26:56.528Z"
+  },
+  "invitationToken": "3bd0d931667fe8ebd387070c03662c5afaad53dd7389bf44cfbb67191311e8fb"
+}
+
+4ee07852-63ae-45ee-a4b1-bb3afaca9c73
