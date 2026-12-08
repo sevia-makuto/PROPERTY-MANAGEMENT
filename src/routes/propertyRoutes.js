@@ -1539,7 +1539,7 @@ router.post(
 
             await client.query("BEGIN");
 
-            // 3. Verify property access and lock the property
+            // 3. Verify property access and lock property
             let propertyQuery;
             let propertyValues;
 
@@ -1559,7 +1559,6 @@ router.post(
                     propertyId,
                     req.session.userId,
                 ];
-
             } else {
                 propertyQuery = `
                     SELECT id
@@ -1612,9 +1611,47 @@ router.post(
                         message: "This tenant account is inactive",
                     });
                 }
+
+                // 5. Check existing property association
+                const associationResult = await client.query(
+                    `SELECT pt.id, pt.status
+                     FROM property_tenants pt
+                     JOIN tenant_profiles tp
+                        ON tp.id = pt.tenant_id
+                     WHERE pt.property_id = $1
+                     AND tp.user_id = $2
+                     FOR UPDATE OF pt`,
+                    [
+                        propertyId,
+                        existingUser.id,
+                    ]
+                );
+
+                if (associationResult.rows.length > 0) {
+                    const association = associationResult.rows[0];
+
+                    if (association.status === "active") {
+                        await client.query("ROLLBACK");
+
+                        return res.status(409).json({
+                            message: "This tenant is already active in this property",
+                        });
+                    }
+
+                    if (association.status === "pending") {
+                        await client.query("ROLLBACK");
+
+                        return res.status(409).json({
+                            message: "This tenant already has a pending association with this property",
+                        });
+                    }
+
+                    // An inactive association can be reactivated
+                    // when the tenant accepts a new invitation.
+                }
             }
 
-            // 5. Mark expired pending invitations as expired
+            // 6. Expire old pending invitations
             await client.query(
                 `UPDATE tenant_invitations
                  SET status = 'expired'
@@ -1625,7 +1662,7 @@ router.post(
                 [propertyId, email]
             );
 
-            // 6. Generate a secure invitation token
+            // 7. Generate secure invitation token
             const invitationToken = crypto
                 .randomBytes(32)
                 .toString("hex");
@@ -1635,12 +1672,12 @@ router.post(
                 .update(invitationToken)
                 .digest("hex");
 
-            // 7. Set invitation expiry to 24 hours
+            // 8. Set invitation expiry to 24 hours
             const expiresAt = new Date(
                 Date.now() + 24 * 60 * 60 * 1000
             );
 
-            // 8. Save invitation in the database
+            // 9. Save invitation
             const invitationResult = await client.query(
                 `INSERT INTO tenant_invitations (
                     property_id,
@@ -1648,9 +1685,9 @@ router.post(
                     invited_by,
                     token_hash,
                     expires_at
-                 )
-                 VALUES ($1, $2, $3, $4, $5)
-                 RETURNING
+                )
+                VALUES ($1, $2, $3, $4, $5)
+                RETURNING
                     id,
                     property_id,
                     invited_email,
@@ -1673,7 +1710,7 @@ router.post(
                 invitation: invitationResult.rows[0],
             };
 
-            // Development only: later we will send this through email.
+            // Development only
             if (process.env.NODE_ENV !== "production") {
                 response.invitationToken = invitationToken;
             }
@@ -1682,7 +1719,14 @@ router.post(
 
         } catch (error) {
             if (client) {
-                await client.query("ROLLBACK");
+                try {
+                    await client.query("ROLLBACK");
+                } catch (rollbackError) {
+                    console.error(
+                        "Rollback error:",
+                        rollbackError.message
+                    );
+                }
             }
 
             if (error.code === "23505") {
@@ -1707,7 +1751,6 @@ router.post(
         }
     }
 );
-
 
 
 

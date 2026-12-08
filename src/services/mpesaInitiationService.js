@@ -36,11 +36,7 @@ async function verifyMpesaDatabase(client) {
 
     if (actualDatabase !== approvedDatabase) {
         throw new Error(
-            "M-Pesa operation blocked. Connected database '" +
-            actualDatabase +
-            "' does not match the approved database '" +
-            approvedDatabase +
-            "'."
+            `M-Pesa operation blocked. Connected database '${actualDatabase}' does not match the approved database '${approvedDatabase}'.`
         );
     }
 }
@@ -93,6 +89,13 @@ function getBalanceAmount(value) {
     return amount;
 }
 
+/**
+ * Save the identifiers returned by Safaricom.
+ *
+ * A pending transaction will be automatically moved
+ * to timed_out and scheduled for reconciliation if
+ * its callback does not arrive within the waiting period.
+ */
 async function updateTransactionAfterDaraja(
     transactionId,
     darajaResponse
@@ -111,6 +114,9 @@ async function updateTransactionAfterDaraja(
                 merchant_request_id = $1,
                 checkout_request_id = $2,
                 status = 'pending',
+                result_code = NULL,
+                result_description = NULL,
+                next_reconciliation_at = NULL,
                 updated_at = NOW()
             WHERE id = $3
               AND status = 'initiated'
@@ -125,7 +131,7 @@ async function updateTransactionAfterDaraja(
 
         if (result.rowCount !== 1) {
             throw new Error(
-                "Could not save the Safaricom request identifiers."
+                "Could not save the Safaricom request identifiers. The transaction may already have been processed."
             );
         }
 
@@ -148,6 +154,13 @@ async function updateTransactionAfterDaraja(
     }
 }
 
+/**
+ * Save the result of an initiation error.
+ *
+ * If the outcome is uncertain, retain the transaction
+ * as timed_out and schedule reconciliation when a
+ * CheckoutRequestID is available.
+ */
 async function markTransactionAfterFailure(
     transactionId,
     error,
@@ -159,13 +172,21 @@ async function markTransactionAfterFailure(
     try {
         await verifyMpesaDatabase(client);
 
-        const status = uncertain ? "timed_out" : "failed";
+        const status = uncertain
+            ? "timed_out"
+            : "failed";
 
         const description = String(
             error?.message || "M-Pesa request failed."
         ).slice(0, 500);
 
-        await client.query(
+        const merchantRequestId =
+            darajaResponse?.merchantRequestId || null;
+
+        const checkoutRequestId =
+            darajaResponse?.checkoutRequestId || null;
+
+        const result = await client.query(
             `
             UPDATE mpesa_transactions
             SET
@@ -176,7 +197,20 @@ async function markTransactionAfterFailure(
                     COALESCE($2, checkout_request_id),
 
                 status = $3,
+
                 result_description = $4,
+
+                next_reconciliation_at =
+                    CASE
+                        WHEN $3 = 'timed_out'
+                         AND COALESCE(
+                            $2,
+                            checkout_request_id
+                         ) IS NOT NULL
+                        THEN NOW()
+                        ELSE NULL
+                    END,
+
                 updated_at = NOW()
 
             WHERE id = $5
@@ -185,21 +219,32 @@ async function markTransactionAfterFailure(
                   'pending',
                   'timed_out'
               )
+
+            RETURNING id, status
             `,
             [
-                darajaResponse?.merchantRequestId || null,
-                darajaResponse?.checkoutRequestId || null,
+                merchantRequestId,
+                checkoutRequestId,
                 status,
                 description,
                 transactionId,
             ]
         );
 
+        if (result.rowCount === 1) {
+            console.log(
+                `M-Pesa transaction ${transactionId} saved with status ${result.rows[0].status}.`
+            );
+        }
+
     } finally {
         client.release();
     }
 }
 
+/**
+ * Start a tenant STK Push payment.
+ */
 async function initiateTenantMpesaPayment(userId, input) {
     if (!userId) {
         throw createError(
@@ -221,9 +266,12 @@ async function initiateTenantMpesaPayment(userId, input) {
         phone_number: phoneOverride,
     } = input;
 
-    if (!propertyTenantId) {
+    if (
+        typeof propertyTenantId !== "string" ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(propertyTenantId)
+    ) {
         throw createError(
-            "Property tenant association ID is required."
+            "A valid property tenant association ID is required."
         );
     }
 
@@ -329,9 +377,14 @@ async function initiateTenantMpesaPayment(userId, input) {
 
         const association = associationResult.rows[0];
 
+        // Do not allow a second request while the previous
+        // request has an unresolved payment outcome.
         const existingTransaction = await client.query(
             `
-            SELECT id, status
+            SELECT
+                id,
+                status,
+                created_at
             FROM mpesa_transactions
             WHERE property_tenant_id = $1
               AND status IN (
@@ -346,8 +399,11 @@ async function initiateTenantMpesaPayment(userId, input) {
         );
 
         if (existingTransaction.rowCount > 0) {
+            const existing =
+                existingTransaction.rows[0];
+
             throw createError(
-                "An earlier M-Pesa request is unresolved. Reconcile it before initiating another STK Push.",
+                `An earlier M-Pesa request is still unresolved (status: ${existing.status}). Wait for reconciliation before initiating another STK Push.`,
                 409
             );
         }
@@ -447,6 +503,21 @@ async function initiateTenantMpesaPayment(userId, input) {
             transactionDesc: "RentPayment",
         });
 
+        // Daraja normally returns responseCode "0"
+        // when it accepts the STK Push request.
+        const responseCode =
+            darajaResponse?.responseCode;
+
+        if (
+            responseCode !== undefined &&
+            String(responseCode) !== "0"
+        ) {
+            throw createError(
+                darajaResponse.responseDescription ||
+                "Safaricom rejected the STK Push request."
+            );
+        }
+
         darajaAccepted = true;
 
         if (
@@ -512,7 +583,7 @@ async function initiateTenantMpesaPayment(userId, input) {
 
         if (uncertain) {
             throw createError(
-                "The STK Push outcome is uncertain. Do not retry yet. The transaction must be reconciled first.",
+                "The STK Push outcome is uncertain. Manageasy has retained the transaction for reconciliation. Do not retry yet.",
                 503
             );
         }
@@ -524,7 +595,9 @@ async function initiateTenantMpesaPayment(userId, input) {
     }
 }
 
-// Tenant checks the status of their own STK Push transaction.
+/**
+ * Get the status of a tenant's own STK Push transaction.
+ */
 async function getTenantMpesaTransactionStatus(
     userId,
     transactionId
@@ -596,7 +669,6 @@ async function getTenantMpesaTransactionStatus(
         client.release();
     }
 
-    // Do not query Safaricom again for a terminal transaction.
     if (
         ["successful", "failed"].includes(transaction.status)
     ) {
@@ -615,13 +687,14 @@ async function getTenantMpesaTransactionStatus(
     }
 
     if (!transaction.checkout_request_id) {
-        throw createError(
-            "Safaricom's CheckoutRequestID has not been saved for this transaction. Its outcome cannot be queried yet.",
-            409
-        );
+        return {
+            transaction_id: transaction.id,
+            status: transaction.status,
+            message:
+                "The Safaricom CheckoutRequestID is not available. This transaction remains unresolved and requires reconciliation.",
+        };
     }
 
-    // Ask Daraja for the current STK Push outcome.
     const queryResult = await queryStkPush(
         transaction.checkout_request_id
     );
@@ -632,7 +705,6 @@ async function getTenantMpesaTransactionStatus(
             ? null
             : String(queryResult.resultCode);
 
-    // A definitive non-zero result means the STK payment failed.
     if (
         resultCode !== null &&
         resultCode !== "0" &&
@@ -650,6 +722,8 @@ async function getTenantMpesaTransactionStatus(
                     status = 'failed',
                     result_code = $1,
                     result_description = $2,
+                    next_reconciliation_at = NULL,
+                    last_reconciliation_at = NOW(),
                     updated_at = NOW()
                 WHERE id = $3
                   AND status IN (
@@ -680,15 +754,11 @@ async function getTenantMpesaTransactionStatus(
             result_description:
                 queryResult.resultDescription ||
                 queryResult.responseDescription,
-            message: "Safaricom reports that this STK Push was not completed.",
+            message:
+                "Safaricom reports that this STK Push was not completed.",
         };
     }
 
-    // ResultCode 0 does not provide the receipt and callback
-    // metadata required by our payment-confirmation workflow.
-    // Keep the local transaction unresolved until the callback
-    // is processed or another verified reconciliation process
-    // supplies the missing payment details.
     if (resultCode === "0") {
         return {
             transaction_id: transaction.id,
@@ -697,7 +767,7 @@ async function getTenantMpesaTransactionStatus(
             safaricom_result_description:
                 queryResult.resultDescription,
             message:
-                "Safaricom reports a successful STK result. The payment is awaiting callback metadata before it can be recorded and allocated.",
+                "Safaricom reports a successful STK result. The payment is awaiting verified callback metadata before it can be recorded and allocated.",
         };
     }
 

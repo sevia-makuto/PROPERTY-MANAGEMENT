@@ -6,9 +6,30 @@ const { z } = require("zod");
 const pool = require("../config/db");
 const requireAuth = require("../middleware/requireAuth");
 
+const {
+    loginLimiter,
+    loginSlowDown,
+    registrationLimiter,
+    forgotPasswordLimiter,
+    resetPasswordLimiter,
+} = require("../middleware/rateLimiters");
+
+const {
+    generateResetToken,
+    hashResetToken,
+} = require("../utils/passwordReset");
+
+const {
+    sendPasswordResetEmail,
+} = require("../utils/emailService");
+
 const router = express.Router();
 
-// Registration validation
+
+// ==========================================
+// REGISTRATION VALIDATION
+// ==========================================
+
 const registerSchema = z.object({
     full_name: z.string()
         .trim()
@@ -39,8 +60,11 @@ const registerSchema = z.object({
 });
 
 
+// ==========================================
 // LANDLORD REGISTRATION
-router.post("/register", async (req, res) => {
+// ==========================================
+
+router.post("/register", registrationLimiter, async (req, res) => {
     const validation = registerSchema.safeParse(req.body);
 
     if (!validation.success) {
@@ -65,16 +89,13 @@ router.post("/register", async (req, res) => {
     let transactionStarted = false;
 
     try {
-        // Hash password
         const passwordHash = await bcrypt.hash(password, 12);
 
         client = await pool.connect();
 
-        // Start transaction
         await client.query("BEGIN");
         transactionStarted = true;
 
-        // Create user account
         const userResult = await client.query(
             `INSERT INTO users
                 (full_name, email, password_hash, role)
@@ -85,7 +106,6 @@ router.post("/register", async (req, res) => {
 
         const user = userResult.rows[0];
 
-        // Create landlord profile
         await client.query(
             `INSERT INTO landlord_profiles
                 (user_id, phone, address)
@@ -93,7 +113,6 @@ router.post("/register", async (req, res) => {
             [user.id, phone, address || null]
         );
 
-        // Commit transaction
         await client.query("COMMIT");
         transactionStarted = false;
 
@@ -107,13 +126,15 @@ router.post("/register", async (req, res) => {
             try {
                 await client.query("ROLLBACK");
             } catch (rollbackError) {
-                console.error("Rollback failed:", rollbackError.message);
+                console.error(
+                    "Rollback failed:",
+                    rollbackError.message
+                );
             }
         }
 
         console.error("Registration error:", error.message);
 
-        // Duplicate email
         if (error.code === "23505") {
             return res.status(409).json({
                 message: "An account with this email already exists",
@@ -130,6 +151,12 @@ router.post("/register", async (req, res) => {
         }
     }
 });
+
+
+// ==========================================
+// LOGIN VALIDATION
+// ==========================================
+
 const loginSchema = z.object({
     email: z.string()
         .trim()
@@ -144,7 +171,12 @@ const loginSchema = z.object({
         ),
 });
 
-router.post("/login", async (req, res) => {
+
+// ==========================================
+// LOGIN
+// ==========================================
+
+router.post("/login", loginLimiter, loginSlowDown, async (req, res) => {
     const validation = loginSchema.safeParse(req.body);
 
     if (!validation.success) {
@@ -194,58 +226,452 @@ router.post("/login", async (req, res) => {
             });
         }
 
+        await new Promise((resolve, reject) => {
+            req.session.regenerate((error) => {
+                if (error) return reject(error);
+                resolve();
+            });
+        });
+
         req.session.userId = user.id;
         req.session.role = user.role;
 
-        req.session.save((error) => {
-            if (error) {
-                console.error("Session save error:", error.message);
-
-                return res.status(500).json({
-                    message: "Login failed",
-                });
-            }
-
-            return res.status(200).json({
-                message: "Login successful",
-                user: {
-                    id: user.id,
-                    full_name: user.full_name,
-                    email: user.email,
-                    role: user.role,
-                },
+        await new Promise((resolve, reject) => {
+            req.session.save((error) => {
+                if (error) return reject(error);
+                resolve();
             });
+        });
+
+        return res.status(200).json({
+            message: "Login successful",
+            user: {
+                id: user.id,
+                full_name: user.full_name,
+                email: user.email,
+                role: user.role,
+            },
         });
 
     } catch (error) {
         console.error("Login error:", error.message);
 
         return res.status(500).json({
-            message: "An internal server error occurred",
+            message: "Login failed due to a server error",
         });
     }
 });
+
+
+// ==========================================
+// FORGOT PASSWORD VALIDATION
+// ==========================================
+
+const forgotPasswordSchema = z.object({
+    email: z.string()
+        .trim()
+        .toLowerCase()
+        .pipe(z.email().max(254)),
+});
+
+
+// ==========================================
+// FORGOT PASSWORD
+// ==========================================
+
+router.post(
+    "/forgot-password",
+    forgotPasswordLimiter,
+    async (req, res) => {
+        const validation = forgotPasswordSchema.safeParse(req.body);
+
+        if (!validation.success) {
+            return res.status(400).json({
+                message: "Please provide a valid email address",
+            });
+        }
+
+        const { email } = validation.data;
+
+        let resetDetails = null;
+        let client;
+
+        try {
+            client = await pool.connect();
+
+            await client.query("BEGIN");
+
+            const userResult = await client.query(
+                `SELECT id, email
+                 FROM users
+                 WHERE email = $1
+                   AND is_active = TRUE
+                 FOR UPDATE`,
+                [email]
+            );
+
+            const user = userResult.rows[0];
+
+            if (user) {
+                const resetToken = generateResetToken();
+                const tokenHash = hashResetToken(resetToken);
+
+                await client.query(
+                    `DELETE FROM password_reset_tokens
+                     WHERE user_id = $1`,
+                    [user.id]
+                );
+
+                await client.query(
+                    `INSERT INTO password_reset_tokens
+                        (user_id, token_hash, expires_at)
+                     VALUES
+                        ($1, $2, NOW() + INTERVAL '15 minutes')`,
+                    [user.id, tokenHash]
+                );
+
+                resetDetails = {
+                    email: user.email,
+                    tokenHash,
+                    resetToken,
+                };
+            }
+
+            await client.query("COMMIT");
+
+        } catch (error) {
+            if (client) {
+                try {
+                    await client.query("ROLLBACK");
+                } catch (rollbackError) {
+                    console.error(
+                        "Password reset rollback failed:",
+                        rollbackError.message
+                    );
+                }
+            }
+
+            console.error(
+                "Forgot password database error:",
+                error.message
+            );
+
+            return res.status(500).json({
+                message: "Unable to process your request right now",
+            });
+
+        } finally {
+            if (client) {
+                client.release();
+            }
+        }
+
+        if (resetDetails) {
+            try {
+                const resetLink =
+                    `${process.env.FRONTEND_URL}/reset-password?token=${encodeURIComponent(resetDetails.resetToken)}`;
+
+                await sendPasswordResetEmail(
+                    resetDetails.email,
+                    resetLink
+                );
+
+            } catch (error) {
+                console.error(
+                    "Forgot password email delivery failed:",
+                    error.message
+                );
+
+                try {
+                    await pool.query(
+                        `DELETE FROM password_reset_tokens
+                         WHERE token_hash = $1`,
+                        [resetDetails.tokenHash]
+                    );
+                } catch (cleanupError) {
+                    console.error(
+                        "Reset token cleanup failed:",
+                        cleanupError.message
+                    );
+                }
+            }
+        }
+
+        return res.status(200).json({
+            message:
+                "If an account exists with that email, password reset instructions will be sent.",
+        });
+    }
+);
+
+
+// ==========================================
+// RESET PASSWORD VALIDATION
+// ==========================================
+
+const resetPasswordSchema = z.object({
+    token: z.string()
+        .length(64, "Invalid or expired reset token")
+        .regex(/^[a-f0-9]{64}$/, "Invalid or expired reset token"),
+
+    newPassword: z.string()
+        .min(8, "Password must have at least 8 characters")
+        .refine(
+            (value) => Buffer.byteLength(value, "utf8") <= 72,
+            "Password cannot exceed 72 bytes"
+        ),
+});
+
+
+// ==========================================
+// RESET PASSWORD
+// ==========================================
+
+router.post(
+    "/reset-password",
+    resetPasswordLimiter,
+    async (req, res) => {
+        const validation = resetPasswordSchema.safeParse(req.body);
+
+        if (!validation.success) {
+            return res.status(400).json({
+                message: "Invalid password reset details",
+                errors: validation.error.issues.map((issue) => ({
+                    field: issue.path.join("."),
+                    message: issue.message,
+                })),
+            });
+        }
+
+        const { token, newPassword } = validation.data;
+
+        const tokenHash = hashResetToken(token);
+
+        let client;
+        let transactionStarted = false;
+
+        try {
+            const passwordHash = await bcrypt.hash(newPassword, 12);
+
+            client = await pool.connect();
+
+            await client.query("BEGIN");
+            transactionStarted = true;
+
+            const tokenResult = await client.query(
+                `SELECT id, user_id
+                 FROM password_reset_tokens
+                 WHERE token_hash = $1
+                   AND used_at IS NULL
+                   AND expires_at > NOW()
+                 FOR UPDATE`,
+                [tokenHash]
+            );
+
+            const resetRecord = tokenResult.rows[0];
+
+            if (!resetRecord) {
+                await client.query("ROLLBACK");
+                transactionStarted = false;
+
+                return res.status(400).json({
+                    message: "Invalid or expired password reset link",
+                });
+            }
+
+            const userResult = await client.query(
+                `UPDATE users
+                 SET password_hash = $1,
+                     updated_at = NOW()
+                 WHERE id = $2
+                   AND is_active = TRUE
+                 RETURNING id`,
+                [passwordHash, resetRecord.user_id]
+            );
+
+            if (userResult.rowCount === 0) {
+                await client.query("ROLLBACK");
+                transactionStarted = false;
+
+                return res.status(400).json({
+                    message: "Invalid or expired password reset link",
+                });
+            }
+
+            await client.query(
+                `UPDATE password_reset_tokens
+                 SET used_at = NOW()
+                 WHERE id = $1`,
+                [resetRecord.id]
+            );
+
+            await client.query(
+                `DELETE FROM password_reset_tokens
+                 WHERE user_id = $1
+                   AND id <> $2`,
+                [resetRecord.user_id, resetRecord.id]
+            );
+
+            await client.query(
+                `DELETE FROM user_sessions
+                 WHERE sess->>'userId' = $1`,
+                [String(resetRecord.user_id)]
+            );
+
+            await client.query("COMMIT");
+            transactionStarted = false;
+
+            return res.status(200).json({
+                message:
+                    "Password reset successful. Please log in using your new password.",
+            });
+
+        } catch (error) {
+            if (client && transactionStarted) {
+                try {
+                    await client.query("ROLLBACK");
+                } catch (rollbackError) {
+                    console.error(
+                        "Password reset rollback failed:",
+                        rollbackError.message
+                    );
+                }
+            }
+
+            console.error("Reset password error:", error.message);
+
+            return res.status(500).json({
+                message: "Password reset failed due to a server error",
+            });
+
+        } finally {
+            if (client) {
+                client.release();
+            }
+        }
+    }
+);
+
+
+// ==========================================
+// UPDATE LANDLORD PROFILE VALIDATION
+// ==========================================
+
+const updateLandlordProfileSchema = z.object({
+    full_name: z.string()
+        .trim()
+        .min(3, "Full name must have at least 3 characters")
+        .max(100, "Full name cannot exceed 100 characters"),
+
+    phone: z.string()
+        .trim()
+        .min(7, "Phone number must have at least 7 characters")
+        .max(20, "Phone number cannot exceed 20 characters"),
+
+    address: z.string()
+        .trim()
+        .max(255, "Address cannot exceed 255 characters")
+        .optional()
+        .default(""),
+});
+
+
+// ==========================================
+// GET CURRENT AUTHENTICATED USER
+// ==========================================
+
 router.get("/me", requireAuth, async (req, res) => {
     try {
         const result = await pool.query(
             `SELECT
-                id,
-                full_name,
-                email,
-                role,
-                is_active,
-                created_at
-             FROM users
-             WHERE id = $1`,
+                u.id,
+                u.full_name,
+                u.email,
+                u.role,
+                u.is_active,
+                u.created_at,
+
+                lp.phone AS landlord_phone,
+                lp.address AS landlord_address,
+
+                tp.id AS tenant_profile_id,
+                tp.phone AS tenant_phone,
+                tp.national_id,
+                tp.emergency_contact
+
+             FROM users u
+
+             LEFT JOIN landlord_profiles lp
+                ON lp.user_id = u.id
+
+             LEFT JOIN tenant_profiles tp
+                ON tp.user_id = u.id
+
+             WHERE u.id = $1`,
             [req.session.userId]
         );
 
-        const user = result.rows[0];
+        const record = result.rows[0];
 
-        if (!user || !user.is_active) {
+        if (!record || !record.is_active) {
             return res.status(401).json({
                 message: "User account is no longer available",
             });
+        }
+
+        let user;
+
+        if (record.role === "landlord") {
+            user = {
+                id: record.id,
+                full_name: record.full_name,
+                email: record.email,
+                role: record.role,
+                is_active: record.is_active,
+                created_at: record.created_at,
+
+                // Keep these fields for frontend compatibility.
+                phone: record.landlord_phone,
+                address: record.landlord_address,
+
+                landlord_profile: {
+                    phone: record.landlord_phone,
+                    address: record.landlord_address,
+                },
+
+                tenant_profile: null,
+            };
+
+        } else if (record.role === "tenant") {
+            user = {
+                id: record.id,
+                full_name: record.full_name,
+                email: record.email,
+                role: record.role,
+                is_active: record.is_active,
+                created_at: record.created_at,
+
+                tenant_profile: record.tenant_profile_id
+                    ? {
+                        id: record.tenant_profile_id,
+                        phone: record.tenant_phone,
+                        national_id: record.national_id,
+                        emergency_contact: record.emergency_contact,
+                    }
+                    : null,
+
+                landlord_profile: null,
+            };
+
+        } else {
+            user = {
+                id: record.id,
+                full_name: record.full_name,
+                email: record.email,
+                role: record.role,
+                is_active: record.is_active,
+                created_at: record.created_at,
+            };
         }
 
         return res.status(200).json({
@@ -261,7 +687,134 @@ router.get("/me", requireAuth, async (req, res) => {
         });
     }
 });
-router.post("/logout", requireAuth, (req, res, next) => {
+
+
+// ==========================================
+// UPDATE LANDLORD PROFILE
+// ==========================================
+
+router.patch("/profile", requireAuth, async (req, res) => {
+    if (req.session.role !== "landlord") {
+        return res.status(403).json({
+            message: "Only landlords can update this profile",
+        });
+    }
+
+    const validation = updateLandlordProfileSchema.safeParse(req.body);
+
+    if (!validation.success) {
+        return res.status(400).json({
+            message: "Profile validation failed",
+            errors: validation.error.issues.map((issue) => ({
+                field: issue.path.join("."),
+                message: issue.message,
+            })),
+        });
+    }
+
+    const {
+        full_name,
+        phone,
+        address,
+    } = validation.data;
+
+    let client;
+    let transactionStarted = false;
+
+    try {
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+        transactionStarted = true;
+
+        const userResult = await client.query(
+            `UPDATE users
+             SET full_name = $1,
+                 updated_at = NOW()
+             WHERE id = $2
+               AND is_active = TRUE
+             RETURNING
+                id,
+                full_name,
+                email,
+                role,
+                is_active,
+                created_at`,
+            [full_name, req.session.userId]
+        );
+
+        const user = userResult.rows[0];
+
+        if (!user) {
+            await client.query("ROLLBACK");
+            transactionStarted = false;
+
+            return res.status(401).json({
+                message: "User account is no longer available",
+            });
+        }
+
+        const profileResult = await client.query(
+            `UPDATE landlord_profiles
+             SET phone = $1,
+                 address = $2
+             WHERE user_id = $3
+             RETURNING phone, address`,
+            [phone, address || null, req.session.userId]
+        );
+
+        if (profileResult.rowCount === 0) {
+            await client.query("ROLLBACK");
+            transactionStarted = false;
+
+            return res.status(404).json({
+                message: "Landlord profile not found",
+            });
+        }
+
+        await client.query("COMMIT");
+        transactionStarted = false;
+
+        return res.status(200).json({
+            message: "Profile updated successfully",
+            user: {
+                ...user,
+                phone: profileResult.rows[0].phone,
+                address: profileResult.rows[0].address,
+            },
+        });
+
+    } catch (error) {
+        if (client && transactionStarted) {
+            try {
+                await client.query("ROLLBACK");
+            } catch (rollbackError) {
+                console.error(
+                    "Profile update rollback failed:",
+                    rollbackError.message
+                );
+            }
+        }
+
+        console.error("Update profile error:", error.message);
+
+        return res.status(500).json({
+            message: "Failed to update profile",
+        });
+
+    } finally {
+        if (client) {
+            client.release();
+        }
+    }
+});
+
+
+// ==========================================
+// LOGOUT
+// ==========================================
+
+router.post("/logout", requireAuth, (req, res) => {
     req.session.destroy((error) => {
         if (error) {
             console.error("Logout error:", error.message);
@@ -273,7 +826,7 @@ router.post("/logout", requireAuth, (req, res, next) => {
 
         res.clearCookie("manageasy.sid", {
             httpOnly: true,
-            secure: process.env.NODE_ENV === "production",
+            secure: false,
             sameSite: "lax",
             path: "/",
         });
@@ -283,5 +836,6 @@ router.post("/logout", requireAuth, (req, res, next) => {
         });
     });
 });
+
 
 module.exports = router;

@@ -9,16 +9,20 @@ const requireRole = require("../middleware/requireRole");
 
 const router = express.Router();
 
+
+// ======================================================
+// 1. GET ALL TENANTS ASSOCIATED WITH A PROPERTY
+// ======================================================
+
 router.get(
     "/properties/:id/tenants",
     requireAuth,
     requireRole("landlord", "property_manager", "platform_admin"),
     async (req, res) => {
 
-        // 1. Validate property ID
-        const propertyIdSchema = z.string().uuid();
-
-        const validation = propertyIdSchema.safeParse(req.params.id);
+        const validation = z.string()
+            .uuid()
+            .safeParse(req.params.id);
 
         if (!validation.success) {
             return res.status(400).json({
@@ -29,7 +33,6 @@ router.get(
         const propertyId = validation.data;
 
         try {
-            // 2. Check property access based on user role
             let accessQuery;
             let accessValues;
 
@@ -87,7 +90,6 @@ router.get(
                 });
             }
 
-            // 3. Retrieve tenants associated with the property
             const tenantsResult = await pool.query(
                 `
                 SELECT
@@ -140,14 +142,19 @@ router.get(
 );
 
 
+// ======================================================
+// 2. GET INDIVIDUAL TENANT DETAILS
+// ======================================================
+
 router.get(
     "/:id",
     requireAuth,
     requireRole("landlord", "property_manager", "platform_admin"),
     async (req, res) => {
 
-        // 1. Validate tenant profile ID
-        const validation = z.string().uuid().safeParse(req.params.id);
+        const validation = z.string()
+            .uuid()
+            .safeParse(req.params.id);
 
         if (!validation.success) {
             return res.status(400).json({
@@ -158,8 +165,6 @@ router.get(
         const tenantId = validation.data;
 
         try {
-            // 2. Retrieve tenant and only the property associations
-            // that the authenticated user is allowed to see.
             const result = await pool.query(
                 `
                 SELECT
@@ -210,6 +215,7 @@ router.get(
 
                     OR (
                         $2 = 'property_manager'
+                        AND p.is_active = true
                         AND EXISTS (
                             SELECT 1
                             FROM property_managers pm
@@ -235,7 +241,6 @@ router.get(
                 });
             }
 
-            // 3. Separate tenant details from property associations
             const firstRow = result.rows[0];
 
             const tenant = {
@@ -279,28 +284,33 @@ router.get(
     }
 );
 
+
+// ======================================================
+// 3. DEACTIVATE TENANT PROPERTY ASSOCIATION
+// ======================================================
+
 router.patch(
     "/properties/:id/tenants/:tenantId/deactivate",
     requireAuth,
     requireRole("landlord", "platform_admin"),
     async (req, res) => {
 
-        const propertyIdValidation = z.string()
+        const propertyValidation = z.string()
             .uuid()
             .safeParse(req.params.id);
 
-        const tenantIdValidation = z.string()
+        const tenantValidation = z.string()
             .uuid()
             .safeParse(req.params.tenantId);
 
-        if (!propertyIdValidation.success || !tenantIdValidation.success) {
+        if (!propertyValidation.success || !tenantValidation.success) {
             return res.status(400).json({
                 message: "Invalid property ID or tenant profile ID.",
             });
         }
 
-        const propertyId = propertyIdValidation.data;
-        const tenantId = tenantIdValidation.data;
+        const propertyId = propertyValidation.data;
+        const tenantId = tenantValidation.data;
 
         let client;
 
@@ -309,11 +319,13 @@ router.patch(
 
             await client.query("BEGIN");
 
-            // 1. Lock the property and verify ownership
+            // 1. Lock property and verify ownership/access
+
             let propertyQuery;
             let propertyValues;
 
             if (req.session.role === "landlord") {
+
                 propertyQuery = `
                     SELECT p.id
                     FROM properties p
@@ -330,6 +342,7 @@ router.patch(
                 propertyValues = [propertyId, req.session.userId];
 
             } else {
+
                 propertyQuery = `
                     SELECT id
                     FROM properties
@@ -354,7 +367,8 @@ router.patch(
                 });
             }
 
-            // 2. Lock the tenant association
+            // 2. Lock tenant association
+
             const associationResult = await client.query(
                 `
                 SELECT id, status
@@ -384,7 +398,8 @@ router.patch(
                 });
             }
 
-            // 3. Prevent deactivation if active or scheduled leases exist
+            // 3. Prevent deactivation while leases exist
+
             const leaseResult = await client.query(
                 `
                 SELECT id, status
@@ -409,7 +424,8 @@ router.patch(
                 });
             }
 
-            // 4. Deactivate the property association
+            // 4. Deactivate association
+
             const updateResult = await client.query(
                 `
                 UPDATE property_tenants
@@ -430,7 +446,11 @@ router.patch(
         } catch (error) {
 
             if (client) {
-                await client.query("ROLLBACK");
+                try {
+                    await client.query("ROLLBACK");
+                } catch (rollbackError) {
+                    console.error("Rollback error:", rollbackError.message);
+                }
             }
 
             console.error(
@@ -451,7 +471,9 @@ router.patch(
 );
 
 
-
+// ======================================================
+// 4. REACTIVATE AN INACTIVE TENANT ASSOCIATION
+// ======================================================
 
 router.patch(
     "/properties/:id/tenants/:tenantId/activate",
@@ -484,10 +506,12 @@ router.patch(
             await client.query("BEGIN");
 
             // 1. Lock property and verify access
+
             let propertyQuery;
             let propertyValues;
 
             if (req.session.role === "landlord") {
+
                 propertyQuery = `
                     SELECT p.id
                     FROM properties p
@@ -504,6 +528,7 @@ router.patch(
                 propertyValues = [propertyId, req.session.userId];
 
             } else {
+
                 propertyQuery = `
                     SELECT id
                     FROM properties
@@ -528,7 +553,8 @@ router.patch(
                 });
             }
 
-            // 2. Lock and retrieve tenant account and association
+            // 2. Lock tenant association and account
+
             const associationResult = await client.query(
                 `
                 SELECT
@@ -537,12 +563,16 @@ router.patch(
                     tp.user_id,
                     u.is_active
                 FROM property_tenants pt
+
                 JOIN tenant_profiles tp
                     ON tp.id = pt.tenant_id
+
                 JOIN users u
                     ON u.id = tp.user_id
+
                 WHERE pt.property_id = $1
                 AND pt.tenant_id = $2
+
                 FOR UPDATE OF pt, u
                 `,
                 [propertyId, tenantId]
@@ -559,6 +589,7 @@ router.patch(
             }
 
             // 3. Check tenant account status
+
             if (!association.is_active) {
                 await client.query("ROLLBACK");
 
@@ -567,7 +598,8 @@ router.patch(
                 });
             }
 
-            // 4. Check association status
+            // 4. Only inactive associations may be reactivated
+
             if (association.status === "active") {
                 await client.query("ROLLBACK");
 
@@ -576,7 +608,24 @@ router.patch(
                 });
             }
 
+            if (association.status === "pending") {
+                await client.query("ROLLBACK");
+
+                return res.status(409).json({
+                    message: "Pending tenant associations must be activated through the invitation acceptance process.",
+                });
+            }
+
+            if (association.status !== "inactive") {
+                await client.query("ROLLBACK");
+
+                return res.status(409).json({
+                    message: "This tenant association cannot be reactivated.",
+                });
+            }
+
             // 5. Reactivate the existing association
+
             const updateResult = await client.query(
                 `
                 UPDATE property_tenants
@@ -597,7 +646,11 @@ router.patch(
         } catch (error) {
 
             if (client) {
-                await client.query("ROLLBACK");
+                try {
+                    await client.query("ROLLBACK");
+                } catch (rollbackError) {
+                    console.error("Rollback error:", rollbackError.message);
+                }
             }
 
             console.error(
@@ -616,10 +669,6 @@ router.patch(
         }
     }
 );
-
-
-
-
 
 
 module.exports = router;

@@ -1,11 +1,15 @@
 
 const pool = require("../config/db");
-
 const { queryStkPush } = require("./mpesaService");
 
 const EXPIRY_MINUTES = 2;
-const QUERY_INTERVAL_MINUTES = 1;
 const BATCH_SIZE = 20;
+
+// Increasing delays between unsuccessful reconciliation queries.
+const RETRY_DELAYS_MINUTES = [1, 2, 5, 15, 30, 60];
+
+// Prevent two application instances from processing the same batch.
+const RECONCILIATION_LOCK_ID = 7826142026;
 
 async function verifyMpesaDatabase(client) {
     const approvedDatabase =
@@ -31,13 +35,20 @@ async function verifyMpesaDatabase(client) {
     }
 }
 
+function getRetryDelay(attempts) {
+    const index = Math.min(
+        attempts,
+        RETRY_DELAYS_MINUTES.length - 1
+    );
+
+    return RETRY_DELAYS_MINUTES[index];
+}
+
 /**
- * Changes old unresolved transactions to timed_out.
+ * Move expired requests to timed_out.
  *
- * IMPORTANT:
- * timed_out does NOT mean payment failed.
- * It means the expected waiting period has passed
- * and the outcome still needs reconciliation.
+ * timed_out means the payment outcome is unknown.
+ * It does not mean payment failed.
  */
 async function expireOldMpesaTransactions(client) {
     const result = await client.query(
@@ -45,35 +56,36 @@ async function expireOldMpesaTransactions(client) {
         UPDATE mpesa_transactions
         SET
             status = 'timed_out',
-            result_description =
-                'The expected STK Push waiting period elapsed. Payment outcome requires reconciliation.',
+            result_description = CASE
+                WHEN checkout_request_id IS NULL
+                THEN
+                    'STK Push waiting period elapsed, but no CheckoutRequestID was saved. Manual reconciliation is required.'
+                ELSE
+                    'STK Push waiting period elapsed. Automatic reconciliation is scheduled.'
+            END,
+            next_reconciliation_at = CASE
+                WHEN checkout_request_id IS NULL
+                THEN NULL
+                ELSE NOW()
+            END,
             updated_at = NOW()
         WHERE status IN ('initiated', 'pending')
           AND created_at <=
               NOW() - ($1 * INTERVAL '1 minute')
-        RETURNING
-            id,
-            checkout_request_id,
-            status
+        RETURNING id
         `,
         [EXPIRY_MINUTES]
     );
 
     if (result.rowCount > 0) {
         console.log(
-            `M-Pesa reconciliation: ${result.rowCount} transaction(s) moved to timed_out for investigation.`
+            `M-Pesa: ${result.rowCount} transaction(s) expired and scheduled for reconciliation.`
         );
     }
-
-    return result.rows;
 }
 
 /**
- * Finds timed-out transactions that are ready
- * for another Safaricom status query.
- *
- * Transactions without a CheckoutRequestID cannot
- * be queried and remain unresolved.
+ * Find transactions whose next reconciliation attempt is due.
  */
 async function getTransactionsToReconcile(client) {
     const result = await client.query(
@@ -81,32 +93,76 @@ async function getTransactionsToReconcile(client) {
         SELECT
             id,
             checkout_request_id,
-            status
+            reconciliation_attempts
         FROM mpesa_transactions
         WHERE status = 'timed_out'
           AND checkout_request_id IS NOT NULL
-          AND updated_at <=
-              NOW() - ($1 * INTERVAL '1 minute')
-        ORDER BY created_at ASC
-        LIMIT $2
+          AND next_reconciliation_at IS NOT NULL
+          AND next_reconciliation_at <= NOW()
+        ORDER BY next_reconciliation_at ASC
+        LIMIT $1
         `,
-        [
-            QUERY_INTERVAL_MINUTES,
-            BATCH_SIZE,
-        ]
+        [BATCH_SIZE]
     );
 
     return result.rows;
 }
 
 /**
- * Saves a definitive failed result from Safaricom.
+ * Record a retryable query outcome.
  *
- * The status condition protects transactions that
- * have already been processed by a callback.
+ * Do not change the transaction to failed here.
+ */
+async function recordRetryableOutcome(
+    transaction,
+    description
+) {
+    const client = await pool.connect();
+
+    try {
+        await verifyMpesaDatabase(client);
+
+        const delay = getRetryDelay(
+            Number(transaction.reconciliation_attempts || 0)
+        );
+
+        const result = await client.query(
+            `
+            UPDATE mpesa_transactions
+            SET
+                reconciliation_attempts =
+                    reconciliation_attempts + 1,
+                last_reconciliation_at = NOW(),
+                next_reconciliation_at =
+                    NOW() + ($1 * INTERVAL '1 minute'),
+                result_description = $2,
+                updated_at = NOW()
+            WHERE id = $3
+              AND status = 'timed_out'
+            RETURNING id, reconciliation_attempts
+            `,
+            [
+                delay,
+                String(description).slice(0, 500),
+                transaction.id,
+            ]
+        );
+
+        if (result.rowCount === 1) {
+            console.log(
+                `M-Pesa transaction ${transaction.id}: retry ${result.rows[0].reconciliation_attempts} scheduled in ${delay} minute(s).`
+            );
+        }
+    } finally {
+        client.release();
+    }
+}
+
+/**
+ * Safaricom has returned a definitive non-zero ResultCode.
  */
 async function markTransactionFailed(
-    transactionId,
+    transaction,
     resultCode,
     resultDescription
 ) {
@@ -122,6 +178,10 @@ async function markTransactionFailed(
                 status = 'failed',
                 result_code = $1,
                 result_description = $2,
+                reconciliation_attempts =
+                    reconciliation_attempts + 1,
+                last_reconciliation_at = NOW(),
+                next_reconciliation_at = NULL,
                 updated_at = NOW()
             WHERE id = $3
               AND status IN (
@@ -135,54 +195,69 @@ async function markTransactionFailed(
                 String(resultCode),
                 String(
                     resultDescription ||
-                    "Safaricom reported that the STK Push failed."
+                    "Safaricom confirmed that the STK Push failed."
                 ).slice(0, 500),
-                transactionId,
+                transaction.id,
             ]
         );
 
-        return result.rowCount === 1;
+        if (result.rowCount === 1) {
+            console.log(
+                `M-Pesa transaction ${transaction.id} confirmed failed by Safaricom.`
+            );
+        }
 
+        return result.rowCount === 1;
     } finally {
         client.release();
     }
 }
 
 /**
- * Records the latest reconciliation attempt without
- * treating an uncertain result as a failed payment.
+ * Safaricom reports ResultCode 0.
+ *
+ * Do not create a payment using this query alone.
+ * The callback must provide the receipt and payment metadata.
+ *
+ * Stop automatic querying because the query has returned
+ * a definitive successful outcome.
  */
-async function recordUnresolvedAttempt(
-    transactionId,
-    description
-) {
+async function markAwaitingCallbackMetadata(transaction) {
     const client = await pool.connect();
 
     try {
         await verifyMpesaDatabase(client);
 
-        await client.query(
+        const result = await client.query(
             `
             UPDATE mpesa_transactions
             SET
-                result_description = $1,
+                reconciliation_attempts =
+                    reconciliation_attempts + 1,
+                last_reconciliation_at = NOW(),
+                next_reconciliation_at = NULL,
+                result_description =
+                    'Safaricom reports a successful STK result. Awaiting verified callback metadata and M-Pesa receipt before recording payment.',
                 updated_at = NOW()
-            WHERE id = $2
+            WHERE id = $1
               AND status = 'timed_out'
+            RETURNING id
             `,
-            [
-                String(description).slice(0, 500),
-                transactionId,
-            ]
+            [transaction.id]
         );
 
+        if (result.rowCount === 1) {
+            console.warn(
+                `M-Pesa transaction ${transaction.id} reports success but is awaiting receipt metadata.`
+            );
+        }
     } finally {
         client.release();
     }
 }
 
 /**
- * Queries Safaricom for one transaction.
+ * Reconcile one transaction.
  */
 async function reconcileOneTransaction(transaction) {
     try {
@@ -196,106 +271,120 @@ async function reconcileOneTransaction(transaction) {
                 ? null
                 : String(queryResult.resultCode);
 
-        // A numeric non-zero ResultCode is a definitive
-        // failed STK transaction result.
+        // Definitive failure from Safaricom.
         if (
             resultCode !== null &&
             /^\d+$/.test(resultCode) &&
             resultCode !== "0"
         ) {
-            const updated = await markTransactionFailed(
-                transaction.id,
+            await markTransactionFailed(
+                transaction,
                 resultCode,
                 queryResult.resultDescription ||
                 queryResult.responseDescription ||
-                "Safaricom reported that the STK Push was not completed."
+                "Safaricom confirmed that the STK Push was not completed."
             );
-
-            if (updated) {
-                console.log(
-                    `M-Pesa transaction ${transaction.id} confirmed failed.`
-                );
-            }
 
             return;
         }
 
-        // ResultCode 0 indicates a successful STK result.
-        // We still need callback metadata, including the
-        // M-Pesa receipt, before recording the payment.
+        // Successful STK result, but payment metadata
+        // must still be verified through the callback.
         if (resultCode === "0") {
-            await recordUnresolvedAttempt(
-                transaction.id,
-                "Safaricom reports a successful STK result, but callback payment metadata is missing. Manual reconciliation is required."
-            );
-
-            console.warn(
-                `M-Pesa transaction ${transaction.id} has a successful Safaricom result but is awaiting payment metadata.`
-            );
-
+            await markAwaitingCallbackMetadata(transaction);
             return;
         }
 
-        // No definitive result yet.
-        await recordUnresolvedAttempt(
-            transaction.id,
-            "Safaricom has not returned a definitive STK payment result. Transaction remains unresolved."
+        // No definitive payment result. Retry later.
+        await recordRetryableOutcome(
+            transaction,
+            "Safaricom did not return a definitive payment ResultCode. Automatic reconciliation will retry."
         );
 
-        console.log(
-            `M-Pesa transaction ${transaction.id} remains unresolved.`
-        );
-
+    
     } catch (error) {
         console.error(
-            `M-Pesa query failed for transaction ${transaction.id}:`,
-            error.message
+            `M-Pesa query failed for ${transaction.id}:`,
+            {
+                message: error.message,
+                httpStatus: error.httpStatus || null,
+                darajaResponse: error.darajaResponse || null,
+            }
         );
 
         try {
-            await recordUnresolvedAttempt(
-                transaction.id,
-                `Reconciliation query could not be completed: ${error.message}`
+            await recordRetryableOutcome(
+                transaction,
+                `Safaricom query unavailable: ${error.message}`
             );
         } catch (updateError) {
             console.error(
-                "Could not save M-Pesa reconciliation attempt:",
+                `Could not schedule the next retry for ${transaction.id}:`,
                 updateError.message
             );
         }
     }
+
 }
 
 /**
- * Main scheduled reconciliation function.
+ * Main scheduled reconciliation process.
  */
 async function reconcileMpesaTransactions() {
     const client = await pool.connect();
 
-    let transactions = [];
+    let lockAcquired = false;
 
     try {
         await verifyMpesaDatabase(client);
 
+        const lockResult = await client.query(
+            "SELECT pg_try_advisory_lock($1) AS acquired",
+            [RECONCILIATION_LOCK_ID]
+        );
+
+        lockAcquired = lockResult.rows[0].acquired;
+
+        if (!lockAcquired) {
+            console.log(
+                "M-Pesa reconciliation is already running. Skipping this cycle."
+            );
+            return;
+        }
+
         await expireOldMpesaTransactions(client);
 
-        transactions =
+        const transactions =
             await getTransactionsToReconcile(client);
 
+        if (transactions.length === 0) {
+            return;
+        }
+
+        console.log(
+            `M-Pesa reconciliation: processing ${transactions.length} transaction(s).`
+        );
+
+        for (const transaction of transactions) {
+            await reconcileOneTransaction(transaction);
+        }
+
     } finally {
+        if (lockAcquired) {
+            try {
+                await client.query(
+                    "SELECT pg_advisory_unlock($1)",
+                    [RECONCILIATION_LOCK_ID]
+                );
+            } catch (error) {
+                console.error(
+                    "Could not release M-Pesa reconciliation lock:",
+                    error.message
+                );
+            }
+        }
+
         client.release();
-    }
-
-    if (transactions.length === 0) {
-        return;
-    }
-
-    console.log(
-        `M-Pesa reconciliation: checking ${transactions.length} transaction(s).`
-    );
-
-    for (const transaction of transactions) {
-        await reconcileOneTransaction(transaction);
     }
 }
 

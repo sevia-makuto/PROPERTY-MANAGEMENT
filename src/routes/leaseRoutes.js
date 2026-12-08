@@ -10,6 +10,24 @@ const requireRole = require("../middleware/requireRole");
 const router = express.Router();
 
 // ============================================================
+// SHARED HELPER
+// ============================================================
+
+function formatTimestamp(timestamp) {
+    if (!timestamp) return null;
+
+    return new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Africa/Nairobi",
+        day: "2-digit",
+        month: "2-digit",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true,
+    }).format(new Date(timestamp));
+}
+
+// ============================================================
 // CREATE LEASE
 // ============================================================
 
@@ -62,9 +80,6 @@ router.post(
 
             await client.query("BEGIN");
             transactionStarted = true;
-
-            // Find and lock the property and unit.
-            // Verify that the logged-in user can manage the property.
 
             let propertyQuery;
             let propertyValues;
@@ -159,7 +174,7 @@ router.post(
                 });
             }
 
-            // Verify tenant account.
+            // Verify the tenant account.
 
             const tenantResult = await client.query(
                 `
@@ -197,7 +212,7 @@ router.post(
                 });
             }
 
-            // Verify the tenant's active association with this property.
+            // Verify the tenant's active association with the property.
 
             const associationResult = await client.query(
                 `
@@ -236,7 +251,6 @@ router.post(
                 : "active";
 
             // Create the lease.
-            // IMPORTANT: Save property_id and property_tenant_id as well.
 
             const leaseResult = await client.query(
                 `
@@ -297,8 +311,6 @@ router.post(
                         rollbackError.message
                     );
                 }
-
-                transactionStarted = false;
             }
 
             console.error("Create lease error:", error.message);
@@ -359,6 +371,8 @@ router.get(
                     l.id AS lease_id,
                     l.tenant_id,
                     l.unit_id,
+                    l.property_id,
+                    l.property_tenant_id,
                     l.start_date::text AS start_date,
                     l.end_date::text AS end_date,
                     l.monthly_rent,
@@ -388,9 +402,10 @@ router.get(
 
                 JOIN units un
                     ON un.id = l.unit_id
+                    AND un.property_id = l.property_id
 
                 JOIN properties p
-                    ON p.id = un.property_id
+                    ON p.id = l.property_id
 
                 WHERE
                     (
@@ -408,6 +423,7 @@ router.get(
 
                         OR (
                             $1 = 'property_manager'
+                            AND p.is_active = TRUE
                             AND EXISTS (
                                 SELECT 1
                                 FROM property_managers pm
@@ -437,28 +453,12 @@ router.get(
                 ]
             );
 
-            const formattedLeases = result.rows.map((lease) => {
-                const formatTimestamp = (timestamp) => {
-                    if (!timestamp) return null;
-
-                    return new Intl.DateTimeFormat("en-GB", {
-                        timeZone: "Africa/Nairobi",
-                        day: "2-digit",
-                        month: "2-digit",
-                        year: "numeric",
-                        hour: "2-digit",
-                        minute: "2-digit",
-                        hour12: true,
-                    }).format(new Date(timestamp));
-                };
-
-                return {
-                    ...lease,
-                    created_at: formatTimestamp(lease.created_at),
-                    updated_at: formatTimestamp(lease.updated_at),
-                    cancelled_at: formatTimestamp(lease.cancelled_at),
-                };
-            });
+            const formattedLeases = result.rows.map((lease) => ({
+                ...lease,
+                created_at: formatTimestamp(lease.created_at),
+                updated_at: formatTimestamp(lease.updated_at),
+                cancelled_at: formatTimestamp(lease.cancelled_at),
+            }));
 
             return res.status(200).json({
                 count: formattedLeases.length,
@@ -493,68 +493,77 @@ router.get(
         }
 
         try {
+            // Check access to the root lease in this renewal chain.
+
             const accessResult = await pool.query(
                 `
-                SELECT 1
-                FROM leases l
+                WITH RECURSIVE ancestors AS (
+                    SELECT id, renewal_of_lease_id
+                    FROM leases
+                    WHERE id = $1
 
-                JOIN units un
-                    ON un.id = l.unit_id
+                    UNION ALL
 
-                JOIN properties p
-                    ON p.id = un.property_id
+                    SELECT previous.id, previous.renewal_of_lease_id
+                    FROM leases previous
+                    JOIN ancestors child
+                        ON child.renewal_of_lease_id = previous.id
+                ),
 
-                JOIN tenant_profiles tp
-                    ON tp.id = l.tenant_id
-
-                WHERE l.id = (
-                    WITH RECURSIVE ancestors AS (
-                        SELECT id, renewal_of_lease_id
-                        FROM leases
-                        WHERE id = $1
-
-                        UNION ALL
-
-                        SELECT previous.id, previous.renewal_of_lease_id
-                        FROM leases previous
-                        JOIN ancestors child
-                            ON child.renewal_of_lease_id = previous.id
-                    )
+                root_lease AS (
                     SELECT id
                     FROM ancestors
                     WHERE renewal_of_lease_id IS NULL
                     LIMIT 1
                 )
 
-                AND (
-                    $2 = 'platform_admin'
+                SELECT 1
+                FROM root_lease r
 
-                    OR (
-                        $2 = 'landlord'
-                        AND EXISTS (
-                            SELECT 1
-                            FROM landlord_profiles lp
-                            WHERE lp.user_id = $3
-                            AND lp.id = p.landlord_id
+                JOIN leases l
+                    ON l.id = r.id
+
+                JOIN units un
+                    ON un.id = l.unit_id
+                    AND un.property_id = l.property_id
+
+                JOIN properties p
+                    ON p.id = l.property_id
+
+                JOIN tenant_profiles tp
+                    ON tp.id = l.tenant_id
+
+                WHERE
+                    (
+                        $2 = 'platform_admin'
+
+                        OR (
+                            $2 = 'landlord'
+                            AND EXISTS (
+                                SELECT 1
+                                FROM landlord_profiles lp
+                                WHERE lp.user_id = $3
+                                AND lp.id = p.landlord_id
+                            )
+                        )
+
+                        OR (
+                            $2 = 'property_manager'
+                            AND p.is_active = TRUE
+                            AND EXISTS (
+                                SELECT 1
+                                FROM property_managers pm
+                                WHERE pm.property_id = p.id
+                                AND pm.manager_user_id = $3
+                                AND pm.revoked_at IS NULL
+                            )
+                        )
+
+                        OR (
+                            $2 = 'tenant'
+                            AND tp.user_id = $3
                         )
                     )
-
-                    OR (
-                        $2 = 'property_manager'
-                        AND EXISTS (
-                            SELECT 1
-                            FROM property_managers pm
-                            WHERE pm.property_id = p.id
-                            AND pm.manager_user_id = $3
-                            AND pm.revoked_at IS NULL
-                        )
-                    )
-
-                    OR (
-                        $2 = 'tenant'
-                        AND tp.user_id = $3
-                    )
-                )
                 `,
                 [
                     leaseId,
@@ -568,6 +577,8 @@ router.get(
                     message: "Lease history not found.",
                 });
             }
+
+            // Retrieve the complete renewal chain.
 
             const result = await pool.query(
                 `
@@ -619,6 +630,10 @@ router.get(
                     lh.id AS lease_id,
                     lh.renewal_of_lease_id,
                     lh.renewal_level,
+                    lh.tenant_id,
+                    lh.unit_id,
+                    lh.property_id,
+                    lh.property_tenant_id,
                     lh.start_date::text AS start_date,
                     lh.end_date::text AS end_date,
                     lh.monthly_rent,
@@ -646,9 +661,10 @@ router.get(
 
                 JOIN units un
                     ON un.id = lh.unit_id
+                    AND un.property_id = lh.property_id
 
                 JOIN properties p
-                    ON p.id = un.property_id
+                    ON p.id = lh.property_id
 
                 ORDER BY lh.renewal_level ASC
                 `,
@@ -696,6 +712,8 @@ router.get(
                     l.id AS lease_id,
                     l.tenant_id,
                     l.unit_id,
+                    l.property_id,
+                    l.property_tenant_id,
                     l.start_date::text AS start_date,
                     l.end_date::text AS end_date,
                     l.monthly_rent,
@@ -726,9 +744,10 @@ router.get(
 
                 JOIN units un
                     ON un.id = l.unit_id
+                    AND un.property_id = l.property_id
 
                 JOIN properties p
-                    ON p.id = un.property_id
+                    ON p.id = l.property_id
 
                 WHERE l.id = $1
 
@@ -747,6 +766,7 @@ router.get(
 
                     OR (
                         $2 = 'property_manager'
+                        AND p.is_active = TRUE
                         AND EXISTS (
                             SELECT 1
                             FROM property_managers pm
@@ -775,8 +795,15 @@ router.get(
                 });
             }
 
+            const lease = result.rows[0];
+
             return res.status(200).json({
-                lease: result.rows[0],
+                lease: {
+                    ...lease,
+                    created_at: formatTimestamp(lease.created_at),
+                    updated_at: formatTimestamp(lease.updated_at),
+                    cancelled_at: formatTimestamp(lease.cancelled_at),
+                },
             });
 
         } catch (error) {
@@ -829,10 +856,12 @@ router.patch(
 
         const updates = validation.data;
 
-        const client = await pool.connect();
+        let client;
         let transactionStarted = false;
 
         try {
+            client = await pool.connect();
+
             await client.query("BEGIN");
             transactionStarted = true;
 
@@ -842,16 +871,21 @@ router.patch(
                     l.*,
                     l.start_date::text AS start_date_text,
                     l.end_date::text AS end_date_text,
-                    p.id AS property_id,
                     p.landlord_id,
                     p.is_active AS property_active
+
                 FROM leases l
+
                 JOIN units un
                     ON un.id = l.unit_id
+                    AND un.property_id = l.property_id
+
                 JOIN properties p
-                    ON p.id = un.property_id
+                    ON p.id = l.property_id
+
                 WHERE l.id = $1
-                FOR UPDATE OF l, p
+
+                FOR UPDATE OF l, un, p
                 `,
                 [leaseId]
             );
@@ -944,10 +978,13 @@ router.patch(
                     deposit_amount = $4,
                     updated_at = NOW()
                 WHERE id = $5
+
                 RETURNING
                     id,
                     tenant_id,
                     unit_id,
+                    property_id,
+                    property_tenant_id,
                     start_date::text AS start_date,
                     end_date::text AS end_date,
                     monthly_rent,
@@ -975,7 +1012,7 @@ router.patch(
             });
 
         } catch (error) {
-            if (transactionStarted) {
+            if (client && transactionStarted) {
                 try {
                     await client.query("ROLLBACK");
                 } catch (rollbackError) {
@@ -984,8 +1021,6 @@ router.patch(
                         rollbackError.message
                     );
                 }
-
-                transactionStarted = false;
             }
 
             if (error.code === "23P01") {
@@ -1007,7 +1042,9 @@ router.patch(
             });
 
         } finally {
-            client.release();
+            if (client) {
+                client.release();
+            }
         }
     }
 );
@@ -1044,12 +1081,18 @@ router.post(
             });
         }
 
-        const { end_date, monthly_rent, deposit_amount } = validation.data;
+        const {
+            end_date,
+            monthly_rent,
+            deposit_amount,
+        } = validation.data;
 
-        const client = await pool.connect();
+        let client;
         let transactionStarted = false;
 
         try {
+            client = await pool.connect();
+
             await client.query("BEGIN");
             transactionStarted = true;
 
@@ -1058,14 +1101,21 @@ router.post(
                 SELECT
                     l.*,
                     l.end_date::text AS end_date_text,
-                    p.landlord_id
+                    p.landlord_id,
+                    p.is_active AS property_active
+
                 FROM leases l
+
                 JOIN units un
                     ON un.id = l.unit_id
+                    AND un.property_id = l.property_id
+
                 JOIN properties p
-                    ON p.id = un.property_id
+                    ON p.id = l.property_id
+
                 WHERE l.id = $1
-                FOR UPDATE OF l, p
+
+                FOR UPDATE OF l, un, p
                 `,
                 [previousLeaseId]
             );
@@ -1114,6 +1164,15 @@ router.post(
                 });
             }
 
+            if (!previousLease.property_active) {
+                await client.query("ROLLBACK");
+                transactionStarted = false;
+
+                return res.status(409).json({
+                    message: "A lease cannot be renewed for an archived property.",
+                });
+            }
+
             const startDate = previousLease.end_date_text;
 
             if (startDate === null) {
@@ -1148,11 +1207,16 @@ router.post(
                 });
             }
 
+            // Copy the original property and tenant association.
+            // Both fields are required by the leases table.
+
             const renewalResult = await client.query(
                 `
                 INSERT INTO leases (
                     tenant_id,
                     unit_id,
+                    property_id,
+                    property_tenant_id,
                     start_date,
                     end_date,
                     monthly_rent,
@@ -1160,12 +1224,14 @@ router.post(
                     status,
                     renewal_of_lease_id
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, 'scheduled', $7)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'scheduled', $9)
 
                 RETURNING
                     id,
                     tenant_id,
                     unit_id,
+                    property_id,
+                    property_tenant_id,
                     start_date::text AS start_date,
                     end_date::text AS end_date,
                     monthly_rent,
@@ -1178,6 +1244,8 @@ router.post(
                 [
                     previousLease.tenant_id,
                     previousLease.unit_id,
+                    previousLease.property_id,
+                    previousLease.property_tenant_id,
                     startDate,
                     end_date,
                     monthly_rent,
@@ -1196,7 +1264,7 @@ router.post(
             });
 
         } catch (error) {
-            if (transactionStarted) {
+            if (client && transactionStarted) {
                 try {
                     await client.query("ROLLBACK");
                 } catch (rollbackError) {
@@ -1205,8 +1273,6 @@ router.post(
                         rollbackError.message
                     );
                 }
-
-                transactionStarted = false;
             }
 
             if (
@@ -1237,7 +1303,9 @@ router.post(
             });
 
         } finally {
-            client.release();
+            if (client) {
+                client.release();
+            }
         }
     }
 );
@@ -1246,16 +1314,16 @@ router.post(
 // CANCEL SCHEDULED LEASE
 // ============================================================
 
+const cancellationSchema = z.object({
+    reason: z.string().trim().min(5).max(500),
+}).strict();
+
 router.patch(
     "/:id/cancel",
     requireAuth,
     requireRole("landlord", "platform_admin"),
     async (req, res) => {
         const leaseId = req.params.id;
-
-        const cancellationSchema = z.object({
-            reason: z.string().trim().min(5).max(500),
-        }).strict();
 
         if (!z.uuid().safeParse(leaseId).success) {
             return res.status(400).json({
@@ -1286,13 +1354,19 @@ router.patch(
                 SELECT
                     l.*,
                     p.landlord_id
+
                 FROM leases l
+
                 JOIN units un
                     ON un.id = l.unit_id
+                    AND un.property_id = l.property_id
+
                 JOIN properties p
-                    ON p.id = un.property_id
+                    ON p.id = l.property_id
+
                 WHERE l.id = $1
-                FOR UPDATE OF l, p
+
+                FOR UPDATE OF l, un, p
                 `,
                 [leaseId]
             );
@@ -1350,11 +1424,15 @@ router.patch(
                     cancelled_by = $1,
                     cancellation_reason = $2,
                     updated_at = NOW()
+
                 WHERE id = $3
+
                 RETURNING
                     id,
                     tenant_id,
                     unit_id,
+                    property_id,
+                    property_tenant_id,
                     start_date::text AS start_date,
                     end_date::text AS end_date,
                     monthly_rent,
@@ -1392,8 +1470,12 @@ router.patch(
                         rollbackError.message
                     );
                 }
+            }
 
-                transactionStarted = false;
+            if (error.code === "23514") {
+                return res.status(400).json({
+                    message: "Lease cancellation violates a database constraint.",
+                });
             }
 
             console.error("Cancel lease error:", error.message);
