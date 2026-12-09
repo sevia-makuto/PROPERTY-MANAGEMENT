@@ -6,8 +6,8 @@ const requireRole = require("../middleware/requireRole");
 
 const {
     getTenantFinancialSummary,
+    getTenantRentCharges,
 } = require("../services/tenantFinancialService");
-
 const {
     getTenantPaymentHistory,
 } = require("../services/tenantPaymentHistoryService");
@@ -67,5 +67,33 @@ router.get(
         }
     }
 );
+
+// GET /api/tenant/financial/charges
+router.get(
+    "/charges",
+    requireAuth,
+    requireRole("tenant"),
+    async (req, res) => {
+        try {
+            const charges = await getTenantRentCharges(
+                req.session.userId
+            );
+
+            return res.status(200).json({
+                message: "Tenant rent charges retrieved successfully.",
+                ...charges,
+            });
+        } catch (error) {
+            console.error("Tenant rent charges error:", error);
+
+            return res.status(error.statusCode || 500).json({
+                message: error.statusCode
+                    ? error.message
+                    : "Unable to retrieve tenant rent charges.",
+            });
+        }
+    }
+);
+
 
 module.exports = router;

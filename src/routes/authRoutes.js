@@ -554,7 +554,7 @@ router.post(
 
 
 // ==========================================
-// UPDATE LANDLORD PROFILE VALIDATION
+// PROFILE UPDATE VALIDATION
 // ==========================================
 
 const updateLandlordProfileSchema = z.object({
@@ -575,6 +575,37 @@ const updateLandlordProfileSchema = z.object({
         .default(""),
 });
 
+const updateTenantProfileSchema = z.object({
+    full_name: z.string()
+        .trim()
+        .min(3, "Full name must have at least 3 characters")
+        .max(100, "Full name cannot exceed 100 characters"),
+
+    phone: z.string()
+        .trim()
+        .min(7, "Phone number must have at least 7 characters")
+        .max(20, "Phone number cannot exceed 20 characters"),
+
+    emergency_contact: z.string()
+        .trim()
+        .max(100, "Emergency contact cannot exceed 100 characters")
+        .optional()
+        .default(""),
+});
+
+// PROPERTY MANAGER PROFILE
+const updateManagerProfileSchema = z.object({
+    full_name: z.string()
+        .trim()
+        .min(3, "Full name must have at least 3 characters")
+        .max(100, "Full name cannot exceed 100 characters"),
+
+    phone: z.string()
+        .trim()
+        .min(7, "Phone number must have at least 7 characters")
+        .max(20, "Phone number cannot exceed 20 characters"),
+});
+
 
 // ==========================================
 // GET CURRENT AUTHENTICATED USER
@@ -590,6 +621,7 @@ router.get("/me", requireAuth, async (req, res) => {
                 u.role,
                 u.is_active,
                 u.created_at,
+                u.phone AS manager_phone,
 
                 lp.phone AS landlord_phone,
                 lp.address AS landlord_address,
@@ -629,8 +661,6 @@ router.get("/me", requireAuth, async (req, res) => {
                 role: record.role,
                 is_active: record.is_active,
                 created_at: record.created_at,
-
-                // Keep these fields for frontend compatibility.
                 phone: record.landlord_phone,
                 address: record.landlord_address,
 
@@ -663,6 +693,19 @@ router.get("/me", requireAuth, async (req, res) => {
                 landlord_profile: null,
             };
 
+        } else if (record.role === "property_manager") {
+            user = {
+                id: record.id,
+                full_name: record.full_name,
+                email: record.email,
+                role: record.role,
+                is_active: record.is_active,
+                created_at: record.created_at,
+                phone: record.manager_phone,
+                landlord_profile: null,
+                tenant_profile: null,
+            };
+
         } else {
             user = {
                 id: record.id,
@@ -690,17 +733,26 @@ router.get("/me", requireAuth, async (req, res) => {
 
 
 // ==========================================
-// UPDATE LANDLORD PROFILE
+// UPDATE USER PROFILE
+// Supports landlords, tenants and managers
 // ==========================================
 
 router.patch("/profile", requireAuth, async (req, res) => {
-    if (req.session.role !== "landlord") {
+    const role = req.session.role;
+
+    let validation;
+
+    if (role === "landlord") {
+        validation = updateLandlordProfileSchema.safeParse(req.body);
+    } else if (role === "tenant") {
+        validation = updateTenantProfileSchema.safeParse(req.body);
+    } else if (role === "property_manager") {
+        validation = updateManagerProfileSchema.safeParse(req.body);
+    } else {
         return res.status(403).json({
-            message: "Only landlords can update this profile",
+            message: "Your account is not permitted to edit this profile.",
         });
     }
-
-    const validation = updateLandlordProfileSchema.safeParse(req.body);
 
     if (!validation.success) {
         return res.status(400).json({
@@ -712,11 +764,7 @@ router.patch("/profile", requireAuth, async (req, res) => {
         });
     }
 
-    const {
-        full_name,
-        phone,
-        address,
-    } = validation.data;
+    const { full_name, phone } = validation.data;
 
     let client;
     let transactionStarted = false;
@@ -727,6 +775,7 @@ router.patch("/profile", requireAuth, async (req, res) => {
         await client.query("BEGIN");
         transactionStarted = true;
 
+        // Update the account's name.
         const userResult = await client.query(
             `UPDATE users
              SET full_name = $1,
@@ -754,22 +803,116 @@ router.patch("/profile", requireAuth, async (req, res) => {
             });
         }
 
-        const profileResult = await client.query(
-            `UPDATE landlord_profiles
-             SET phone = $1,
-                 address = $2
-             WHERE user_id = $3
-             RETURNING phone, address`,
-            [phone, address || null, req.session.userId]
-        );
+        let updatedUser;
 
-        if (profileResult.rowCount === 0) {
-            await client.query("ROLLBACK");
-            transactionStarted = false;
+        // LANDLORD PROFILE
+        if (role === "landlord") {
+            const { address } = validation.data;
 
-            return res.status(404).json({
-                message: "Landlord profile not found",
-            });
+            const profileResult = await client.query(
+                `UPDATE landlord_profiles
+                 SET phone = $1,
+                     address = $2
+                 WHERE user_id = $3
+                 RETURNING phone, address`,
+                [phone, address || null, req.session.userId]
+            );
+
+            if (profileResult.rowCount === 0) {
+                await client.query("ROLLBACK");
+                transactionStarted = false;
+
+                return res.status(404).json({
+                    message: "Landlord profile not found",
+                });
+            }
+
+            updatedUser = {
+                ...user,
+                phone: profileResult.rows[0].phone,
+                address: profileResult.rows[0].address,
+                landlord_profile: {
+                    phone: profileResult.rows[0].phone,
+                    address: profileResult.rows[0].address,
+                },
+                tenant_profile: null,
+            };
+        }
+
+        // TENANT PROFILE
+        if (role === "tenant") {
+            const { emergency_contact } = validation.data;
+
+            const profileResult = await client.query(
+                `UPDATE tenant_profiles
+                 SET phone = $1,
+                     emergency_contact = $2
+                 WHERE user_id = $3
+                 RETURNING
+                    id,
+                    phone,
+                    national_id,
+                    emergency_contact`,
+                [
+                    phone,
+                    emergency_contact || null,
+                    req.session.userId,
+                ]
+            );
+
+            if (profileResult.rowCount === 0) {
+                await client.query("ROLLBACK");
+                transactionStarted = false;
+
+                return res.status(404).json({
+                    message: "Tenant profile not found",
+                });
+            }
+
+            const tenantProfile = profileResult.rows[0];
+
+            updatedUser = {
+                ...user,
+                phone: tenantProfile.phone,
+                address: null,
+                landlord_profile: null,
+                tenant_profile: {
+                    id: tenantProfile.id,
+                    phone: tenantProfile.phone,
+                    national_id: tenantProfile.national_id,
+                    emergency_contact: tenantProfile.emergency_contact,
+                },
+            };
+        }
+
+        // PROPERTY MANAGER PROFILE
+        if (role === "property_manager") {
+            const managerResult = await client.query(
+                `UPDATE users
+                 SET phone = $1,
+                     updated_at = NOW()
+                 WHERE id = $2
+                   AND is_active = TRUE
+                 RETURNING phone`,
+                [phone, req.session.userId]
+            );
+
+            if (managerResult.rowCount === 0) {
+                await client.query("ROLLBACK");
+                transactionStarted = false;
+
+                return res.status(404).json({
+                    message: "Property manager account not found",
+                });
+            }
+
+            updatedUser = {
+                ...user,
+                phone: managerResult.rows[0].phone,
+                address: null,
+                landlord_profile: null,
+                tenant_profile: null,
+            };
         }
 
         await client.query("COMMIT");
@@ -777,11 +920,7 @@ router.patch("/profile", requireAuth, async (req, res) => {
 
         return res.status(200).json({
             message: "Profile updated successfully",
-            user: {
-                ...user,
-                phone: profileResult.rows[0].phone,
-                address: profileResult.rows[0].address,
-            },
+            user: updatedUser,
         });
 
     } catch (error) {

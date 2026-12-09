@@ -34,6 +34,28 @@ const recordPaymentSchema = z.object({
         .nullable(),
 }).strict();
 
+// Schema for reversing a confirmed payment
+const reversePaymentSchema = z.object({
+    amount: z
+        .number()
+        .positive("Reversal amount must be greater than zero.")
+        .finite("Reversal amount must be a valid number."),
+
+    reason: z
+        .string()
+        .trim()
+        .min(1, "A reversal reason is required.")
+        .max(500, "Reversal reason cannot exceed 500 characters."),
+
+    externalReference: z
+        .string()
+        .trim()
+        .max(150, "External reference cannot exceed 150 characters.")
+        .optional()
+        .nullable(),
+}).strict();
+
 module.exports = {
     recordPaymentSchema,
+    reversePaymentSchema,
 };

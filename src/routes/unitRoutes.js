@@ -270,7 +270,7 @@ router.get(
 );
 
 router.get(
-    "/:id",
+    "/units/:id",
     requireAuth,
     requireRole("landlord", "property_manager", "platform_admin"),
     async (req, res) => {
