@@ -216,7 +216,8 @@ router.post("/accept", async (req, res) => {
             `SELECT id
              FROM property_managers
              WHERE manager_user_id = $1
-             AND property_id = $2`,
+             AND property_id = $2
+             AND revoked_at IS NULL`,
             [managerUser.id, invitation.property_id]
         );
 

@@ -11,7 +11,391 @@ const router = express.Router();
 
 
 // ======================================================
-// 1. GET ALL TENANTS ASSOCIATED WITH A PROPERTY
+// 1. GET TENANT DASHBOARD
+// ======================================================
+
+router.get(
+    "/tenant/me/dashboard",
+    requireAuth,
+    requireRole("tenant"),
+    async (req, res) => {
+
+        const userId = req.session.userId;
+
+        try {
+
+            // 1. Retrieve the authenticated tenant's profile
+
+            const tenantResult = await pool.query(
+                `
+                SELECT
+                    tp.id AS tenant_profile_id,
+                    tp.phone,
+                    tp.national_id,
+                    tp.emergency_contact,
+                    tp.created_at AS profile_created_at,
+
+                    u.id AS user_id,
+                    u.full_name,
+                    u.email
+
+                FROM tenant_profiles tp
+
+                JOIN users u
+                    ON u.id = tp.user_id
+
+                WHERE tp.user_id = $1
+                AND u.is_active = true
+                `,
+                [userId]
+            );
+
+            if (tenantResult.rows.length === 0) {
+                return res.status(404).json({
+                    message: "Tenant profile not found or account is inactive.",
+                });
+            }
+
+            const tenant = tenantResult.rows[0];
+
+            const tenantProfileId = tenant.tenant_profile_id;
+
+
+            // 2. Retrieve the tenant's active property associations
+            // Include landlord information for each property
+
+            const propertiesResult = await pool.query(
+                `
+                SELECT
+                    pt.id AS association_id,
+                    pt.status AS association_status,
+                    pt.created_at AS associated_at,
+
+                    p.id AS property_id,
+                    p.property_name,
+                    p.description,
+                    p.address,
+                    p.county,
+                    p.town,
+                    p.is_active AS property_is_active,
+                    p.rent_grace_period_days,
+
+                    lp.id AS landlord_profile_id,
+                    lp.phone AS landlord_phone,
+                    lp.address AS landlord_address,
+
+                    landlord.id AS landlord_user_id,
+                    landlord.full_name AS landlord_name,
+                    landlord.email AS landlord_email
+
+                FROM property_tenants pt
+
+                JOIN properties p
+                    ON p.id = pt.property_id
+
+                JOIN landlord_profiles lp
+                    ON lp.id = p.landlord_id
+
+                JOIN users landlord
+                    ON landlord.id = lp.user_id
+
+                WHERE pt.tenant_id = $1
+                AND pt.status = 'active'
+                AND p.is_active = true
+
+                ORDER BY pt.created_at DESC
+                `,
+                [tenantProfileId]
+            );
+
+            const properties = propertiesResult.rows.map((row) => ({
+                association_id: row.association_id,
+                association_status: row.association_status,
+                associated_at: row.associated_at,
+
+                property_id: row.property_id,
+                property_name: row.property_name,
+                description: row.description,
+                address: row.address,
+                county: row.county,
+                town: row.town,
+                is_active: row.property_is_active,
+                rent_grace_period_days: row.rent_grace_period_days,
+
+                landlord: {
+                    profile_id: row.landlord_profile_id,
+                    user_id: row.landlord_user_id,
+                    full_name: row.landlord_name,
+                    email: row.landlord_email,
+                    phone: row.landlord_phone,
+                    address: row.landlord_address,
+                },
+
+                managers: [],
+                leases: [],
+            }));
+
+
+            // 3. Retrieve currently assigned property managers
+
+            const propertyIds = properties.map(
+                (property) => property.property_id
+            );
+
+            if (propertyIds.length > 0) {
+
+                const managersResult = await pool.query(
+                    `
+                    SELECT
+                        pm.property_id,
+                        pm.assigned_at,
+
+                        u.id AS manager_user_id,
+                        u.full_name,
+                        u.email
+
+                    FROM property_managers pm
+
+                    JOIN users u
+                        ON u.id = pm.manager_user_id
+
+                    WHERE pm.property_id = ANY($1::uuid[])
+                    AND pm.revoked_at IS NULL
+                    AND u.is_active = true
+
+                    ORDER BY pm.assigned_at DESC
+                    `,
+                    [propertyIds]
+                );
+
+                for (const manager of managersResult.rows) {
+
+                    const property = properties.find(
+                        (item) =>
+                            item.property_id === manager.property_id
+                    );
+
+                    if (property) {
+                        property.managers.push({
+                            user_id: manager.manager_user_id,
+                            full_name: manager.full_name,
+                            email: manager.email,
+                            assigned_at: manager.assigned_at,
+                        });
+                    }
+                }
+            }
+
+
+            // 4. Retrieve this tenant's leases and associated units
+
+            const associationIds = properties.map(
+                (property) => property.association_id
+            );
+
+            let leases = [];
+
+            if (associationIds.length > 0) {
+
+                const leasesResult = await pool.query(
+                    `
+                    SELECT
+                        l.id AS lease_id,
+                        l.tenant_id,
+                        l.property_tenant_id,
+                        l.property_id,
+
+                        l.start_date,
+                        l.end_date,
+                        l.monthly_rent,
+                        l.deposit_amount,
+                        l.status AS lease_status,
+                        l.created_at AS lease_created_at,
+
+                        l.renewal_of_lease_id,
+
+                        un.id AS unit_id,
+                        un.unit_number,
+                        un.description AS unit_description,
+                        un.status AS unit_status,
+                        un.monthly_rent AS unit_monthly_rent
+
+                    FROM leases l
+
+                    JOIN units un
+                        ON un.id = l.unit_id
+                        AND un.property_id = l.property_id
+
+                    WHERE l.tenant_id = $1
+                    AND l.property_tenant_id = ANY($2::uuid[])
+
+                    ORDER BY l.start_date DESC
+                    `,
+                    [
+                        tenantProfileId,
+                        associationIds,
+                    ]
+                );
+
+                leases = leasesResult.rows.map((row) => ({
+                    id: row.lease_id,
+                    tenant_id: row.tenant_id,
+                    property_tenant_id: row.property_tenant_id,
+                    property_id: row.property_id,
+
+                    start_date: row.start_date,
+                    end_date: row.end_date,
+                    monthly_rent: row.monthly_rent,
+                    deposit_amount: row.deposit_amount,
+                    status: row.lease_status,
+                    created_at: row.lease_created_at,
+                    renewal_of_lease_id: row.renewal_of_lease_id,
+
+                    unit: {
+                        id: row.unit_id,
+                        unit_number: row.unit_number,
+                        description: row.unit_description,
+                        status: row.unit_status,
+                        monthly_rent: row.unit_monthly_rent,
+                    },
+
+                    maintenance_requests: [],
+                }));
+
+
+                // 5. Retrieve maintenance requests belonging
+                // to the tenant's own leases
+
+                const leaseIds = leases.map(
+                    (lease) => lease.id
+                );
+
+                if (leaseIds.length > 0) {
+
+                    const maintenanceResult = await pool.query(
+                        `
+                        SELECT
+                            mr.id,
+                            mr.lease_id,
+                            mr.title,
+                            mr.description,
+                            mr.priority,
+                            mr.status,
+                            mr.created_at,
+                            mr.updated_at,
+
+                            mr.submitted_by,
+                            mr.assigned_to,
+
+                            assigned_user.full_name AS assigned_to_name,
+                            assigned_user.email AS assigned_to_email
+
+                        FROM maintenance_requests mr
+
+                        LEFT JOIN users assigned_user
+                            ON assigned_user.id = mr.assigned_to
+
+                        WHERE mr.lease_id = ANY($1::uuid[])
+
+                        ORDER BY mr.created_at DESC
+                        `,
+                        [leaseIds]
+                    );
+
+                    for (const request of maintenanceResult.rows) {
+
+                        const lease = leases.find(
+                            (item) => item.id === request.lease_id
+                        );
+
+                        if (lease) {
+                            lease.maintenance_requests.push({
+                                id: request.id,
+                                title: request.title,
+                                description: request.description,
+                                priority: request.priority,
+                                status: request.status,
+                                submitted_by: request.submitted_by,
+                                assigned_to: request.assigned_to,
+
+                                assigned_to_user: request.assigned_to
+                                    ? {
+                                        full_name: request.assigned_to_name,
+                                        email: request.assigned_to_email,
+                                    }
+                                    : null,
+
+                                created_at: request.created_at,
+                                updated_at: request.updated_at,
+                            });
+                        }
+                    }
+                }
+            }
+
+
+            // 6. Attach leases to their corresponding properties
+
+            for (const lease of leases) {
+
+                const property = properties.find(
+                    (item) =>
+                        item.association_id === lease.property_tenant_id
+                );
+
+                if (property) {
+                    property.leases.push(lease);
+                }
+            }
+
+
+            // 7. Return dashboard data
+
+            return res.status(200).json({
+                message: "Tenant dashboard retrieved successfully.",
+
+                tenant: {
+                    tenant_profile_id: tenant.tenant_profile_id,
+                    user_id: tenant.user_id,
+                    full_name: tenant.full_name,
+                    email: tenant.email,
+                    phone: tenant.phone,
+                    national_id: tenant.national_id,
+                    emergency_contact: tenant.emergency_contact,
+                    profile_created_at: tenant.profile_created_at,
+                },
+
+                summary: {
+                    total_properties: properties.length,
+                    total_leases: leases.length,
+                    active_leases: leases.filter(
+                        (lease) => lease.status === "active"
+                    ).length,
+                    scheduled_leases: leases.filter(
+                        (lease) => lease.status === "scheduled"
+                    ).length,
+                },
+
+                properties,
+            });
+
+        } catch (error) {
+
+            console.error(
+                "Get tenant dashboard error:",
+                error.message
+            );
+
+            return res.status(500).json({
+                message: "An internal server error occurred.",
+            });
+        }
+    }
+);
+
+
+// ======================================================
+// 2. GET ALL TENANTS ASSOCIATED WITH A PROPERTY
 // ======================================================
 
 router.get(
@@ -143,7 +527,7 @@ router.get(
 
 
 // ======================================================
-// 2. GET INDIVIDUAL TENANT DETAILS
+// 3. GET INDIVIDUAL TENANT DETAILS
 // ======================================================
 
 router.get(
@@ -286,7 +670,7 @@ router.get(
 
 
 // ======================================================
-// 3. DEACTIVATE TENANT PROPERTY ASSOCIATION
+// 4. DEACTIVATE TENANT PROPERTY ASSOCIATION
 // ======================================================
 
 router.patch(
@@ -472,7 +856,7 @@ router.patch(
 
 
 // ======================================================
-// 4. REACTIVATE AN INACTIVE TENANT ASSOCIATION
+// 5. REACTIVATE AN INACTIVE TENANT ASSOCIATION
 // ======================================================
 
 router.patch(

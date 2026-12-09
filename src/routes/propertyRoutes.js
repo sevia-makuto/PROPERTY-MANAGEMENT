@@ -5,6 +5,11 @@ const crypto = require("crypto");
 const pool = require("../config/db");
 const requireAuth = require("../middleware/requireAuth");
 const requireRole = require("../middleware/requireRole");
+const { createAuditLog } = require("../services/auditLogService");
+const {
+    sendTenantInvitationEmail,
+    sendManagerInvitationEmail,
+} = require("../utils/emailService");
 
 const router = express.Router();
 
@@ -144,6 +149,29 @@ router.post(
                     town || null,
                 ]
             );
+            const property = propertyResult.rows[0];
+
+// Record the property creation in the audit log.
+// This uses the same transaction as property creation.
+await createAuditLog(
+    {
+        userId: req.session.userId,
+        action: "PROPERTY_CREATED",
+        entityType: "property",
+        entityId: property.id,
+        details: {
+            propertyName: property.property_name,
+            address: property.address,
+            county: property.county,
+            town: property.town,
+            createdByRole: req.session.role,
+            landlordProfileId: ownerProfileId,
+        },
+    },
+    client
+);
+
+
 
             await client.query("COMMIT");
 
@@ -174,6 +202,7 @@ router.post(
             }
         }
     }
+    
 );
 
 router.get(
@@ -866,6 +895,7 @@ router.patch(
         }
     }
 );
+
 const managerInvitationSchema = z.object({
     email: z.string()
         .trim()
@@ -901,12 +931,14 @@ router.post(
 
         const client = await pool.connect();
 
+        let transactionCommitted = false;
+
         try {
             await client.query("BEGIN");
 
             let landlordId = null;
 
-            // Resolve the landlord profile from the logged-in user.
+            // 1. Resolve landlord profile.
             if (req.session.role === "landlord") {
                 const landlordResult = await client.query(
                     `SELECT id
@@ -926,9 +958,9 @@ router.post(
                 landlordId = landlordResult.rows[0].id;
             }
 
-            // Verify property ownership and lock the property.
+            // 2. Verify property ownership and lock the property.
             const propertyResult = await client.query(
-                `SELECT id
+                `SELECT id, property_name
                  FROM properties
                  WHERE id = $1
                  AND is_active = TRUE
@@ -945,7 +977,9 @@ router.post(
                 });
             }
 
-            // Check whether an account already uses this email.
+            const property = propertyResult.rows[0];
+
+            // 3. Check whether this email already belongs to an account.
             const userResult = await client.query(
                 `SELECT id, role, is_active
                  FROM users
@@ -971,11 +1005,20 @@ router.post(
                         message: "This property manager account is inactive",
                     });
                 }
-
-                // Existing manager accounts will accept through authentication.
             }
 
-            // Generate a secure invitation token.
+            // 4. Expire old pending invitations.
+            await client.query(
+                `UPDATE manager_invitations
+                 SET status = 'expired'
+                 WHERE property_id = $1
+                 AND LOWER(invited_email) = $2
+                 AND status = 'pending'
+                 AND expires_at <= NOW()`,
+                [propertyId, email]
+            );
+
+            // 5. Generate a new secure token.
             const token = crypto.randomBytes(32).toString("hex");
 
             const tokenHash = crypto
@@ -987,38 +1030,119 @@ router.post(
                 Date.now() + 24 * 60 * 60 * 1000
             );
 
-            const invitationResult = await client.query(
-                `INSERT INTO manager_invitations (
-                    property_id,
-                    invited_email,
-                    invited_by,
-                    token_hash,
-                    expires_at
-                )
-                VALUES ($1, $2, $3, $4, $5)
-                RETURNING id, property_id, invited_email,
-                          status, expires_at, created_at`,
-                [
-                    propertyId,
-                    email,
-                    req.session.userId,
-                    tokenHash,
-                    expiresAt,
-                ]
+            // 6. Check for an existing valid pending invitation.
+            const existingInvitationResult = await client.query(
+                `SELECT id
+                 FROM manager_invitations
+                 WHERE property_id = $1
+                 AND LOWER(invited_email) = $2
+                 AND status = 'pending'
+                 AND expires_at > NOW()
+                 FOR UPDATE`,
+                [propertyId, email]
             );
 
+            let invitation;
+            let isResend = false;
+
+            if (existingInvitationResult.rows.length > 0) {
+                // Rotate the existing invitation token.
+                isResend = true;
+
+                const updateResult = await client.query(
+                    `UPDATE manager_invitations
+                     SET token_hash = $1,
+                         expires_at = $2,
+                         invited_by = $3
+                     WHERE id = $4
+                     RETURNING id, property_id, invited_email,
+                               status, expires_at, created_at`,
+                    [
+                        tokenHash,
+                        expiresAt,
+                        req.session.userId,
+                        existingInvitationResult.rows[0].id,
+                    ]
+                );
+
+                invitation = updateResult.rows[0];
+
+            } else {
+                // Create a new invitation.
+                const insertResult = await client.query(
+                    `INSERT INTO manager_invitations (
+                        property_id,
+                        invited_email,
+                        invited_by,
+                        token_hash,
+                        expires_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5)
+                    RETURNING id, property_id, invited_email,
+                              status, expires_at, created_at`,
+                    [
+                        propertyId,
+                        email,
+                        req.session.userId,
+                        tokenHash,
+                        expiresAt,
+                    ]
+                );
+
+                invitation = insertResult.rows[0];
+            }
+
+            // 7. Commit before attempting email delivery.
             await client.query("COMMIT");
+            transactionCommitted = true;
 
-            return res.status(201).json({
-                message: "Manager invitation created successfully",
-                invitation: invitationResult.rows[0],
+            // 8. Build the manager invitation link.
+            const clientUrl = (
+                process.env.CLIENT_URL || "http://localhost:5173"
+            ).replace(/\/+$/, "");
 
-                // Development only. Do not expose tokens this way in production.
-                invitationToken: token,
+            const invitationLink =
+                `${clientUrl}/manager-invitations/accept?token=${encodeURIComponent(token)}`;
+
+            // 9. Send the invitation email.
+            try {
+                await sendManagerInvitationEmail(
+                    email,
+                    invitationLink,
+                    property.property_name
+                );
+
+            } catch (emailError) {
+                console.error(
+                    "[MANAGER INVITATION EMAIL ERROR]:",
+                    emailError.message
+                );
+
+                return res.status(502).json({
+                    message: "The invitation was saved, but the email could not be delivered. Please retry the invitation.",
+                    invitation,
+                });
+            }
+
+            // 10. Return success.
+            return res.status(isResend ? 200 : 201).json({
+                message: isResend
+                    ? "Manager invitation resent successfully"
+                    : "Manager invitation created and email sent successfully",
+                invitation,
             });
 
         } catch (error) {
-            await client.query("ROLLBACK");
+            if (!transactionCommitted) {
+                try {
+                    await client.query("ROLLBACK");
+                } catch (rollbackError) {
+                    console.error(
+                        "Manager invitation rollback error:",
+                        rollbackError.message
+                    );
+                }
+            }
 
             if (error.code === "23505") {
                 return res.status(409).json({
@@ -1026,7 +1150,10 @@ router.post(
                 });
             }
 
-            console.error("Manager invitation error:", error.message);
+            console.error(
+                "Manager invitation error:",
+                error.message
+            );
 
             return res.status(500).json({
                 message: "Failed to create manager invitation",
@@ -1037,6 +1164,7 @@ router.post(
         }
     }
 );
+
 
 
 router.delete(
@@ -1337,8 +1465,29 @@ router.post(
 
             const assignment = assignmentResult.rows[0];
 
-            // 10. Commit transaction
-            await client.query("COMMIT");
+// 10. Record the manager assignment in the audit log.
+await createAuditLog(
+    {
+        userId: req.session.userId,
+        action: "MANAGER_ASSIGNED",
+        entityType: "property_manager_assignment",
+        entityId: assignment.id,
+        details: {
+            propertyId: propertyId,
+            managerUserId: manager.id,
+            managerName: manager.full_name,
+            managerEmail: manager.email,
+            assignedByRole: req.session.role,
+        },
+    },
+    client
+);
+
+// 11. Commit transaction
+await client.query("COMMIT");
+
+
+           
 
             return res.status(201).json({
                 message: "Property manager assigned successfully",
@@ -1502,6 +1651,7 @@ router.get(
         }
     }
 );
+
 const inviteTenantSchema = z.object({
     email: z.email().trim().toLowerCase().max(254),
 });
@@ -1511,19 +1661,30 @@ router.post(
     requireAuth,
     requireRole("landlord", "platform_admin"),
     async (req, res) => {
+        const requestId = crypto.randomUUID();
         const propertyId = req.params.id;
 
-        // 1. Validate property ID
+        console.log("\n========================================");
+        console.log("[TENANT INVITATION] New request");
+        console.log("[REQUEST ID]", requestId);
+        console.log("[PROPERTY ID]", propertyId);
+        console.log("[USER ID]", req.session.userId);
+        console.log("[ROLE]", req.session.role);
+        console.log("========================================");
+
         if (!z.uuid().safeParse(propertyId).success) {
+            console.error("[INVITATION ERROR] Invalid property ID");
+
             return res.status(400).json({
                 message: "Invalid property ID",
             });
         }
 
-        // 2. Validate invitation email
         const validation = inviteTenantSchema.safeParse(req.body);
 
         if (!validation.success) {
+            console.error("[INVITATION ERROR] Email validation failed");
+
             return res.status(400).json({
                 message: "Invalid tenant email",
                 errors: validation.error.issues,
@@ -1535,23 +1696,29 @@ router.post(
         let client;
 
         try {
+            console.log("[DATABASE] Connecting to PostgreSQL...");
+
             client = await pool.connect();
+
+            console.log("[DATABASE SUCCESS] Connected");
 
             await client.query("BEGIN");
 
-            // 3. Verify property access and lock property
+            console.log("[DATABASE] Transaction started");
+
+            // 1. Verify property access and lock the property.
             let propertyQuery;
             let propertyValues;
 
             if (req.session.role === "landlord") {
                 propertyQuery = `
-                    SELECT p.id
+                    SELECT p.id, p.property_name
                     FROM properties p
                     JOIN landlord_profiles lp
                         ON lp.id = p.landlord_id
                     WHERE p.id = $1
                     AND lp.user_id = $2
-                    AND p.is_active = true
+                    AND p.is_active = TRUE
                     FOR UPDATE OF p
                 `;
 
@@ -1561,15 +1728,17 @@ router.post(
                 ];
             } else {
                 propertyQuery = `
-                    SELECT id
+                    SELECT id, property_name
                     FROM properties
                     WHERE id = $1
-                    AND is_active = true
+                    AND is_active = TRUE
                     FOR UPDATE
                 `;
 
                 propertyValues = [propertyId];
             }
+
+            console.log("[DATABASE] Checking property ownership...");
 
             const propertyResult = await client.query(
                 propertyQuery,
@@ -1577,6 +1746,8 @@ router.post(
             );
 
             if (propertyResult.rows.length === 0) {
+                console.error("[INVITATION ERROR] Property not found or access denied");
+
                 await client.query("ROLLBACK");
 
                 return res.status(404).json({
@@ -1584,19 +1755,31 @@ router.post(
                 });
             }
 
-            // 4. Check whether this email belongs to an existing account
+            const property = propertyResult.rows[0];
+
+            console.log("[INVITATION] Property verified:", property.property_name);
+
+            // 2. Check existing user account.
+            console.log("[DATABASE] Checking existing tenant account...");
+
             const userResult = await client.query(
-                `SELECT id, role, is_active
-                 FROM users
-                 WHERE email = $1
-                 FOR UPDATE`,
+                `
+                    SELECT id, role, is_active
+                    FROM users
+                    WHERE LOWER(email) = $1
+                    FOR UPDATE
+                `,
                 [email]
             );
 
             if (userResult.rows.length > 0) {
                 const existingUser = userResult.rows[0];
 
+                console.log("[INVITATION] Existing account found");
+
                 if (existingUser.role !== "tenant") {
+                    console.error("[INVITATION ERROR] Account has another role");
+
                     await client.query("ROLLBACK");
 
                     return res.status(409).json({
@@ -1605,6 +1788,8 @@ router.post(
                 }
 
                 if (!existingUser.is_active) {
+                    console.error("[INVITATION ERROR] Tenant account is inactive");
+
                     await client.query("ROLLBACK");
 
                     return res.status(409).json({
@@ -1612,15 +1797,19 @@ router.post(
                     });
                 }
 
-                // 5. Check existing property association
+                // 3. Check existing property association.
+                console.log("[DATABASE] Checking tenant-property association...");
+
                 const associationResult = await client.query(
-                    `SELECT pt.id, pt.status
-                     FROM property_tenants pt
-                     JOIN tenant_profiles tp
-                        ON tp.id = pt.tenant_id
-                     WHERE pt.property_id = $1
-                     AND tp.user_id = $2
-                     FOR UPDATE OF pt`,
+                    `
+                        SELECT pt.id, pt.status
+                        FROM property_tenants pt
+                        JOIN tenant_profiles tp
+                            ON tp.id = pt.tenant_id
+                        WHERE pt.property_id = $1
+                        AND tp.user_id = $2
+                        FOR UPDATE OF pt
+                    `,
                     [
                         propertyId,
                         existingUser.id,
@@ -1631,6 +1820,8 @@ router.post(
                     const association = associationResult.rows[0];
 
                     if (association.status === "active") {
+                        console.error("[INVITATION ERROR] Tenant already active");
+
                         await client.query("ROLLBACK");
 
                         return res.status(409).json({
@@ -1639,30 +1830,42 @@ router.post(
                     }
 
                     if (association.status === "pending") {
+                        console.error("[INVITATION ERROR] Association already pending");
+
                         await client.query("ROLLBACK");
 
                         return res.status(409).json({
                             message: "This tenant already has a pending association with this property",
                         });
                     }
-
-                    // An inactive association can be reactivated
-                    // when the tenant accepts a new invitation.
                 }
+            } else {
+                console.log("[INVITATION] No existing account. New tenant will register.");
             }
 
-            // 6. Expire old pending invitations
-            await client.query(
-                `UPDATE tenant_invitations
-                 SET status = 'expired'
-                 WHERE property_id = $1
-                 AND lower(invited_email) = $2
-                 AND status = 'pending'
-                 AND expires_at <= NOW()`,
+            // 4. Expire old invitations.
+            console.log("[DATABASE] Expiring old invitations...");
+
+            const expiredResult = await client.query(
+                `
+                    UPDATE tenant_invitations
+                    SET status = 'expired'
+                    WHERE property_id = $1
+                    AND LOWER(invited_email) = $2
+                    AND status = 'pending'
+                    AND expires_at <= NOW()
+                `,
                 [propertyId, email]
             );
 
-            // 7. Generate secure invitation token
+            console.log(
+                "[DATABASE] Old invitations expired:",
+                expiredResult.rowCount
+            );
+
+            // 5. Generate secure token.
+            console.log("[INVITATION] Generating secure token...");
+
             const invitationToken = crypto
                 .randomBytes(32)
                 .toString("hex");
@@ -1672,28 +1875,34 @@ router.post(
                 .update(invitationToken)
                 .digest("hex");
 
-            // 8. Set invitation expiry to 24 hours
+            console.log("[INVITATION SUCCESS] Token generated (value hidden)");
+
+            // 6. Set expiry.
             const expiresAt = new Date(
                 Date.now() + 24 * 60 * 60 * 1000
             );
 
-            // 9. Save invitation
+            // 7. Save invitation.
+            console.log("[DATABASE] Saving invitation...");
+
             const invitationResult = await client.query(
-                `INSERT INTO tenant_invitations (
-                    property_id,
-                    invited_email,
-                    invited_by,
-                    token_hash,
-                    expires_at
-                )
-                VALUES ($1, $2, $3, $4, $5)
-                RETURNING
-                    id,
-                    property_id,
-                    invited_email,
-                    status,
-                    expires_at,
-                    created_at`,
+                `
+                    INSERT INTO tenant_invitations (
+                        property_id,
+                        invited_email,
+                        invited_by,
+                        token_hash,
+                        expires_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5)
+                    RETURNING
+                        id,
+                        property_id,
+                        invited_email,
+                        status,
+                        expires_at,
+                        created_at
+                `,
                 [
                     propertyId,
                     email,
@@ -1703,31 +1912,66 @@ router.post(
                 ]
             );
 
-            await client.query("COMMIT");
+            console.log(
+                "[DATABASE SUCCESS] Invitation saved:",
+                invitationResult.rows[0].id
+            );
 
-            const response = {
-                message: "Tenant invitation created successfully",
-                invitation: invitationResult.rows[0],
-            };
+            // 8. Build invitation link.
+            const frontendUrl = process.env.CLIENT_URL;
 
-            // Development only
-            if (process.env.NODE_ENV !== "production") {
-                response.invitationToken = invitationToken;
+            if (!frontendUrl) {
+                throw new Error("CLIENT_URL is missing from environment variables");
             }
 
-            return res.status(201).json(response);
+            const invitationLink =
+                `${frontendUrl.replace(/\/+$/, "")}` +
+                `/tenant-invitations/accept?token=${encodeURIComponent(invitationToken)}`;
+
+            // 9. Send email.
+            console.log("[EMAIL] Starting tenant invitation email...");
+            console.log("[EMAIL] Recipient:", email);
+            console.log("[EMAIL] Property:", property.property_name);
+
+            const emailResult = await sendTenantInvitationEmail(
+                email,
+                invitationLink,
+                property.property_name
+            );
+
+            console.log("[EMAIL SUCCESS] Resend accepted invitation");
+            console.log("[EMAIL ID]", emailResult?.id || "Not provided");
+
+            // 10. Commit transaction.
+            console.log("[DATABASE] Committing invitation transaction...");
+
+            await client.query("COMMIT");
+
+            console.log("[INVITATION COMPLETE] Tenant invitation successful");
+            console.log("[REQUEST ID]", requestId);
+            console.log("========================================\n");
+
+            return res.status(201).json({
+                message: "Tenant invitation email sent successfully",
+                invitation: invitationResult.rows[0],
+            });
 
         } catch (error) {
             if (client) {
                 try {
                     await client.query("ROLLBACK");
+                    console.error("[DATABASE] Transaction rolled back");
                 } catch (rollbackError) {
-                    console.error(
-                        "Rollback error:",
-                        rollbackError.message
-                    );
+                    console.error("[DATABASE ROLLBACK ERROR]", rollbackError.message);
                 }
             }
+
+            console.error("\n[TENANT INVITATION FAILED]");
+            console.error("[REQUEST ID]", requestId);
+            console.error("[ERROR MESSAGE]", error.message);
+            console.error("[ERROR CODE]", error.code || "Not provided");
+            console.error("[ERROR STACK]", error.stack);
+            console.error("========================================\n");
 
             if (error.code === "23505") {
                 return res.status(409).json({
@@ -1735,22 +1979,20 @@ router.post(
                 });
             }
 
-            console.error(
-                "Create tenant invitation error:",
-                error.message
-            );
-
             return res.status(500).json({
-                message: "An internal server error occurred",
+                message: "Failed to send tenant invitation email",
+                requestId,
             });
 
         } finally {
             if (client) {
                 client.release();
+                console.log("[DATABASE] Connection released");
             }
         }
     }
 );
+
 
 
 

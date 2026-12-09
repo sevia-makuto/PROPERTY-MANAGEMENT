@@ -22,11 +22,14 @@ const {
     generalApiLimiter,
 } = require("./middleware/rateLimiters");
 
+const apiRequestLogger = require("./middleware/apiRequestLogger");
+
 const authRoutes = require("./routes/authRoutes");
 const requireRole = require("./middleware/requireRole");
 
 const propertyRoutes = require("./routes/propertyRoutes");
 const managerInvitationRoutes = require("./routes/managerInvitationRoutes");
+const managerRoutes = require("./routes/managerRoutes");
 const unitRoutes = require("./routes/unitRoutes");
 const tenantInvitationRoutes = require("./routes/tenantInvitationRoutes");
 const tenantRoutes = require("./routes/tenantRoutes");
@@ -35,11 +38,24 @@ const leaseRoutes = require("./routes/leaseRoutes");
 const paymentRoutes = require("./routes/paymentRoutes");
 const tenantFinancialRoutes = require("./routes/tenantFinancialRoutes");
 const landlordFinancialRoutes = require("./routes/landlordFinancialRoutes");
+const landlordDashboardRoutes = require("./routes/landlordDashboardRoutes");
 const paymentReversalRoutes = require("./routes/paymentReversalRoutes");
+
+const notificationRoutes = require("./routes/notificationRoutes");
+const maintenanceRoutes = require("./routes/maintenanceRoutes");
 
 const mpesaCallbackRoutes = require("./routes/mpesaCallbackRoutes");
 
 const app = express();
+
+// ==========================================
+// SECURITY AND REQUEST LOGGING
+// ==========================================
+
+app.use(helmet());
+
+// Log requests before other middleware can reject them.
+app.use(apiRequestLogger);
 
 // ==========================================
 // CORS CONFIGURATION
@@ -50,8 +66,6 @@ const FRONTEND_URL = process.env.FRONTEND_URL;
 if (!FRONTEND_URL) {
     throw new Error("FRONTEND_URL is missing from .env");
 }
-
-app.use(helmet());
 
 app.use(
     cors({
@@ -88,6 +102,9 @@ app.use(sessionMiddleware);
 // CSRF TOKEN ENDPOINT
 // ==========================================
 
+app.use("/api/notifications", notificationRoutes);
+app.use("/api/maintenance", maintenanceRoutes);
+
 app.get("/api/auth/csrf-token", (req, res) => {
     const csrfToken = generateToken(req);
 
@@ -123,9 +140,10 @@ app.use((req, res, next) => {
 // ==========================================
 
 app.use("/api/auth", authRoutes);
+app.use("/api/manager", managerRoutes);
 
 app.use("/api/landlord/financial", landlordFinancialRoutes);
-
+app.use("/api/landlord/dashboard", landlordDashboardRoutes);
 app.use("/api/properties", propertyRoutes);
 
 app.use("/api/manager-invitations", managerInvitationRoutes);
