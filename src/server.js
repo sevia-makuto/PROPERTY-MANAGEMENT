@@ -43,8 +43,9 @@ const paymentReversalRoutes = require("./routes/paymentReversalRoutes");
 
 const notificationRoutes = require("./routes/notificationRoutes");
 const maintenanceRoutes = require("./routes/maintenanceRoutes");
-
 const mpesaCallbackRoutes = require("./routes/mpesaCallbackRoutes");
+
+const settingsRoutes = require("./routes/settingsRoutes");
 
 const app = express();
 
@@ -102,8 +103,7 @@ app.use(sessionMiddleware);
 // CSRF TOKEN ENDPOINT
 // ==========================================
 
-app.use("/api/notifications", notificationRoutes);
-app.use("/api/maintenance", maintenanceRoutes);
+
 
 app.get("/api/auth/csrf-token", (req, res) => {
     const csrfToken = generateToken(req);
@@ -135,11 +135,17 @@ app.use((req, res, next) => {
     });
 });
 
+
+
+
+
 // ==========================================
 // APPLICATION ROUTES
 // ==========================================
-
+app.use("/api/notifications", notificationRoutes);
+app.use("/api/maintenance", maintenanceRoutes);
 app.use("/api/auth", authRoutes);
+app.use("/api/settings", settingsRoutes);
 app.use("/api/manager", managerRoutes);
 
 app.use("/api/landlord/financial", landlordFinancialRoutes);
