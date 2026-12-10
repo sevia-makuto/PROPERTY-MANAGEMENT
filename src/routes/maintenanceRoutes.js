@@ -137,11 +137,11 @@ const assignMaintenanceSchema = z.object({
     ),
 }).strict();
 
+
 const updateStatusSchema = z.object({
     status: z.enum([
         "in_progress",
         "resolved",
-        "closed",
     ]),
 
     resolution_notes: z.string()
@@ -149,6 +149,19 @@ const updateStatusSchema = z.object({
         .max(2000)
         .optional(),
 }).strict();
+
+const verifyMaintenanceSchema = z.object({
+    decision: z.enum([
+        "confirm",
+        "not_fixed",
+    ]),
+
+    reason: z.string()
+        .trim()
+        .max(1000)
+        .optional(),
+}).strict();
+
 
 // ==========================================
 // TENANT: SUBMIT MAINTENANCE REQUEST
@@ -294,7 +307,7 @@ router.post(
                 notificationType: "maintenance",
                 entityType: "maintenance_request",
                 entityId: maintenanceRequest.id,
-                actionUrl: `/maintenance/${maintenanceRequest.id}`,
+                actionUrl: "/maintenance",
             }, client);
 
             // Find all currently assigned active property managers.
@@ -318,7 +331,7 @@ router.post(
                     notificationType: "maintenance",
                     entityType: "maintenance_request",
                     entityId: maintenanceRequest.id,
-                    actionUrl: `/maintenance/${maintenanceRequest.id}`,
+                    actionUrl:"/maintenance",
                 }, client);
             }
 
@@ -343,7 +356,7 @@ router.post(
                         notificationType: "maintenance",
                         entityType: "maintenance_request",
                         entityId: maintenanceRequest.id,
-                        actionUrl: `/maintenance/${maintenanceRequest.id}`,
+                        actionUrl: "/maintenance",
                         requestTitle: title,
                         propertyName: lease.property_name,
                         status: "open",
@@ -851,7 +864,7 @@ router.patch(
                 notificationType: "maintenance",
                 entityType: "maintenance_request",
                 entityId: request.id,
-                actionUrl: `/maintenance/${request.id}`,
+                actionUrl:"/tenant/maintenance" ,
             }, client);
 
             await createNotification({
@@ -861,7 +874,7 @@ router.patch(
                 notificationType: "maintenance",
                 entityType: "maintenance_request",
                 entityId: request.id,
-                actionUrl: `/maintenance/${request.id}`,
+                actionUrl: "/maintenance",
             }, client);
 
             await client.query("COMMIT");
@@ -875,7 +888,7 @@ router.patch(
                     notificationType: "maintenance",
                     entityType: "maintenance_request",
                     entityId: request.id,
-                    actionUrl: `/maintenance/${request.id}`,
+                    actionUrl: "/tenant/maintenance",
                     requestTitle: request.title,
                     propertyName: request.property_name,
                     status: "assigned",
@@ -888,7 +901,7 @@ router.patch(
                     notificationType: "maintenance",
                     entityType: "maintenance_request",
                     entityId: request.id,
-                    actionUrl: `/maintenance/${request.id}`,
+                    actionUrl: "/maintenance",
                     requestTitle: request.title,
                     propertyName: request.property_name,
                     status: "assigned",
@@ -933,6 +946,7 @@ router.patch(
 // UPDATE MAINTENANCE STATUS
 // ==========================================
 
+
 router.patch(
     "/requests/:id/status",
     requireAuth,
@@ -974,7 +988,6 @@ router.patch(
 
         try {
             client = await pool.connect();
-
             await client.query("BEGIN");
 
             const requestResult = await client.query(
@@ -985,12 +998,16 @@ router.patch(
                     mr.assigned_to,
                     mr.submitted_by,
                     l.property_id,
-                    p.property_name
+                    p.property_name,
+                    p.landlord_id,
+                    lp.user_id AS landlord_user_id
                  FROM maintenance_requests mr
                  INNER JOIN leases l
                     ON l.id = mr.lease_id
                  INNER JOIN properties p
                     ON p.id = l.property_id
+                 INNER JOIN landlord_profiles lp
+                    ON lp.id = p.landlord_id
                  WHERE mr.id = $1
                  FOR UPDATE OF mr`,
                 [idValidation.data]
@@ -1021,7 +1038,7 @@ router.patch(
                 });
             }
 
-            // A manager must be the manager assigned to this request.
+            // A property manager must be assigned to this request.
             if (
                 req.session.role === "property_manager" &&
                 request.assigned_to !== req.session.userId
@@ -1033,11 +1050,10 @@ router.patch(
                 });
             }
 
-            // Enforce the permitted status sequence.
+            // Management users cannot close maintenance requests.
             const validTransitions = {
                 assigned: ["in_progress"],
                 in_progress: ["resolved"],
-                resolved: ["closed"],
             };
 
             if (
@@ -1051,40 +1067,33 @@ router.patch(
                 });
             }
 
-            const updateResult = await client.query(
-                `UPDATE maintenance_requests
-                 SET status = $1,
-                     resolution_notes = COALESCE($2, resolution_notes),
-                     resolved_at = CASE
-                        WHEN $4 ::text = 'resolved' THEN NOW()
-                        ELSE resolved_at
-                     END,
-                     closed_at = CASE
-                        WHEN $4 ::text = 'closed' THEN NOW()
-                        ELSE closed_at
-                     END,
-                     updated_at = NOW()
-                 WHERE id = $3
-                 RETURNING *`,
-                [
-                    newStatus,
-                    resolution_notes || null,
-                    request.id,
-                    newStatus
-                ]
-            );
+           
+const updateResult = await client.query(
+    `UPDATE maintenance_requests
+     SET status = $1,
+         resolution_notes = COALESCE($2, resolution_notes),
+         resolved_at = CASE
+            WHEN $3 = TRUE THEN NOW()
+            ELSE resolved_at
+         END,
+         updated_at = NOW()
+     WHERE id = $4
+     RETURNING *`,
+    [
+        newStatus,
+        resolution_notes || null,
+        newStatus === "resolved",
+        request.id,
+    ]
+);
+
 
             const updatedRequest = updateResult.rows[0];
 
-            let updateMessage;
-
-            if (newStatus === "in_progress") {
-                updateMessage = "Maintenance work has started";
-            } else if (newStatus === "resolved") {
-                updateMessage = `Maintenance request resolved: ${resolution_notes}`;
-            } else {
-                updateMessage = "Maintenance request closed";
-            }
+            const updateMessage =
+                newStatus === "in_progress"
+                    ? "Maintenance work has started"
+                    : `Maintenance completion report submitted: ${resolution_notes}`;
 
             await client.query(
                 `INSERT INTO maintenance_updates (
@@ -1106,33 +1115,73 @@ router.patch(
             );
 
             const tenantMessage =
-                `Your maintenance request "${request.title}" at ${request.property_name} is now ${newStatus.replace(/_/g, " ")}.`;
+                newStatus === "resolved"
+                    ? `The maintenance work for "${request.title}" at ${request.property_name} has been reported as complete. Please inspect the work and confirm whether it is fixed.`
+                    : `Maintenance work has started on "${request.title}" at ${request.property_name}.`;
 
             await createNotification({
                 userId: request.submitted_by,
-                title: "Maintenance request status updated",
+                title: newStatus === "resolved"
+                    ? "Please verify completed maintenance"
+                    : "Maintenance work started",
                 message: tenantMessage,
                 notificationType: "maintenance",
                 entityType: "maintenance_request",
                 entityId: request.id,
-                actionUrl: `/maintenance/${request.id}`,
+                actionUrl: "/tenant/maintenance",
             }, client);
+
+            // Notify the landlord when the manager submits a report.
+            if (newStatus === "resolved") {
+                await createNotification({
+                    userId: request.landlord_user_id,
+                    title: "Maintenance completion report submitted",
+                    message: `The assigned manager has submitted a completion report for "${request.title}" at ${request.property_name}.`,
+                    notificationType: "maintenance",
+                    entityType: "maintenance_request",
+                    entityId: request.id,
+                    actionUrl: "/maintenance",
+                }, client);
+            }
 
             await client.query("COMMIT");
 
-            // Notify the tenant by email after successful commit.
-            await sendNotificationEmail({
-                userId: request.submitted_by,
-                title: "Maintenance request status updated",
-                message: tenantMessage,
-                notificationType: "maintenance",
-                entityType: "maintenance_request",
-                entityId: request.id,
-                actionUrl: `/maintenance/${request.id}`,
-                requestTitle: request.title,
-                propertyName: request.property_name,
-                status: newStatus,
-            });
+            // Send emails after the transaction commits.
+            const emailTasks = [
+                sendNotificationEmail({
+                    userId: request.submitted_by,
+                    title: newStatus === "resolved"
+                        ? "Please verify completed maintenance"
+                        : "Maintenance work started",
+                    message: tenantMessage,
+                    notificationType: "maintenance",
+                    entityType: "maintenance_request",
+                    entityId: request.id,
+                    actionUrl: "/tenant/maintenance",
+                    requestTitle: request.title,
+                    propertyName: request.property_name,
+                    status: newStatus,
+                }),
+            ];
+
+            if (newStatus === "resolved") {
+                emailTasks.push(
+                    sendNotificationEmail({
+                        userId: request.landlord_user_id,
+                        title: "Maintenance completion report submitted",
+                        message: `The assigned manager has submitted a completion report for "${request.title}" at ${request.property_name}.`,
+                        notificationType: "maintenance",
+                        entityType: "maintenance_request",
+                        entityId: request.id,
+                        actionUrl: "/maintenance",
+                        requestTitle: request.title,
+                        propertyName: request.property_name,
+                        status: newStatus,
+                    })
+                );
+            }
+
+            await Promise.all(emailTasks);
 
             return res.status(200).json({
                 message: "Maintenance request status updated successfully",
@@ -1161,5 +1210,260 @@ router.patch(
         }
     }
 );
+
+
+// ==========================================
+// TENANT: VERIFY MAINTENANCE COMPLETION
+// ==========================================
+
+router.patch(
+    "/requests/:id/verify",
+    requireAuth,
+    async (req, res) => {
+
+        if (req.session.role !== "tenant") {
+            return res.status(403).json({
+                message: "Only tenants can verify maintenance work",
+            });
+        }
+
+        const idValidation = z.string().uuid().safeParse(req.params.id);
+
+        if (!idValidation.success) {
+            return res.status(400).json({
+                message: "Invalid maintenance request ID",
+            });
+        }
+
+        const validation = verifyMaintenanceSchema.safeParse(req.body);
+
+        if (!validation.success) {
+            return res.status(400).json({
+                message: "Validation failed",
+                errors: validation.error.issues,
+            });
+        }
+
+        const { decision, reason } = validation.data;
+
+        if (
+            decision === "not_fixed" &&
+            (!reason || reason.length < 5)
+        ) {
+            return res.status(400).json({
+                message: "Please explain why the maintenance work is not fixed. At least 5 characters are required.",
+            });
+        }
+
+        let client;
+
+        try {
+            client = await pool.connect();
+            await client.query("BEGIN");
+
+            const requestResult = await client.query(
+                `SELECT
+                    mr.id,
+                    mr.title,
+                    mr.status,
+                    mr.submitted_by,
+                    mr.assigned_to,
+                    l.property_id,
+                    p.property_name,
+                    lp.user_id AS landlord_user_id,
+                    assigned.full_name AS manager_name
+                 FROM maintenance_requests mr
+                 INNER JOIN leases l
+                    ON l.id = mr.lease_id
+                 INNER JOIN properties p
+                    ON p.id = l.property_id
+                 INNER JOIN landlord_profiles lp
+                    ON lp.id = p.landlord_id
+                 LEFT JOIN users assigned
+                    ON assigned.id = mr.assigned_to
+                 WHERE mr.id = $1
+                 FOR UPDATE OF mr`,
+                [idValidation.data]
+            );
+
+            if (requestResult.rows.length === 0) {
+                await client.query("ROLLBACK");
+
+                return res.status(404).json({
+                    message: "Maintenance request not found",
+                });
+            }
+
+            const request = requestResult.rows[0];
+
+            // A tenant can only verify their own submitted request.
+            if (request.submitted_by !== req.session.userId) {
+                await client.query("ROLLBACK");
+
+                return res.status(403).json({
+                    message: "You can only verify maintenance requests you submitted",
+                });
+            }
+
+            // Only resolved requests can be verified.
+            if (request.status !== "resolved") {
+                await client.query("ROLLBACK");
+
+                return res.status(409).json({
+                    message: `This request cannot be verified because its current status is ${request.status}`,
+                });
+            }
+
+            const newStatus =
+                decision === "confirm" ? "closed" : "in_progress";
+
+            const updateMessage =
+                decision === "confirm"
+                    ? "Tenant confirmed that the maintenance work is complete."
+                    : `Tenant reported that the maintenance work is not fixed. Reason: ${reason}`;
+
+            const updateResult = await client.query(
+                `UPDATE maintenance_requests
+                 SET status = $1,
+                     closed_at = CASE
+                        WHEN $1 = 'closed' THEN NOW()
+                        ELSE NULL
+                     END,
+                     resolved_at = CASE
+                        WHEN $1 = 'in_progress' THEN NULL
+                        ELSE resolved_at
+                     END,
+                     updated_at = NOW()
+                 WHERE id = $2
+                 RETURNING *`,
+                [newStatus, request.id]
+            );
+
+            const updatedRequest = updateResult.rows[0];
+
+            await client.query(
+                `INSERT INTO maintenance_updates (
+                    maintenance_request_id,
+                    user_id,
+                    update_type,
+                    message,
+                    previous_status,
+                    new_status
+                )
+                VALUES ($1, $2, 'status_change', $3, $4, $5)`,
+                [
+                    request.id,
+                    req.session.userId,
+                    updateMessage,
+                    "resolved",
+                    newStatus,
+                ]
+            );
+
+            const landlordMessage =
+                decision === "confirm"
+                    ? `The tenant confirmed that maintenance work for "${request.title}" at ${request.property_name} is complete.`
+                    : `The tenant reported that maintenance work for "${request.title}" at ${request.property_name} is not fixed. Reason: ${reason}`;
+
+            await createNotification({
+                userId: request.landlord_user_id,
+                title: decision === "confirm"
+                    ? "Maintenance work confirmed by tenant"
+                    : "Tenant reported unresolved maintenance",
+                message: landlordMessage,
+                notificationType: "maintenance",
+                entityType: "maintenance_request",
+                entityId: request.id,
+                actionUrl: "/maintenance",
+            }, client);
+
+            // Notify the assigned manager when the tenant rejects the work.
+            if (
+                decision === "not_fixed" &&
+                request.assigned_to
+            ) {
+                await createNotification({
+                    userId: request.assigned_to,
+                    title: "Maintenance work needs further attention",
+                    message: `The tenant reported that "${request.title}" is not fixed. Reason: ${reason}`,
+                    notificationType: "maintenance",
+                    entityType: "maintenance_request",
+                    entityId: request.id,
+                    actionUrl: "/maintenance",
+                }, client);
+            }
+
+            await client.query("COMMIT");
+
+            const emailTasks = [
+                sendNotificationEmail({
+                    userId: request.landlord_user_id,
+                    title: decision === "confirm"
+                        ? "Maintenance work confirmed by tenant"
+                        : "Tenant reported unresolved maintenance",
+                    message: landlordMessage,
+                    notificationType: "maintenance",
+                    entityType: "maintenance_request",
+                    entityId: request.id,
+                    actionUrl: "/maintenance",
+                    requestTitle: request.title,
+                    propertyName: request.property_name,
+                    status: newStatus,
+                }),
+            ];
+
+            if (
+                decision === "not_fixed" &&
+                request.assigned_to
+            ) {
+                emailTasks.push(
+                    sendNotificationEmail({
+                        userId: request.assigned_to,
+                        title: "Maintenance work needs further attention",
+                        message: `The tenant reported that "${request.title}" is not fixed. Reason: ${reason}`,
+                        notificationType: "maintenance",
+                        entityType: "maintenance_request",
+                        entityId: request.id,
+                        actionUrl: "/maintenance",
+                        requestTitle: request.title,
+                        propertyName: request.property_name,
+                        status: newStatus,
+                    })
+                );
+            }
+
+            await Promise.all(emailTasks);
+
+            return res.status(200).json({
+                message: decision === "confirm"
+                    ? "Maintenance work confirmed successfully. Request closed."
+                    : "Your feedback has been submitted. Maintenance work will continue.",
+                request: updatedRequest,
+            });
+
+        } catch (error) {
+            if (client) {
+                try {
+                    await client.query("ROLLBACK");
+                } catch (rollbackError) {
+                    console.error("Rollback error:", rollbackError.message);
+                }
+            }
+
+            console.error("Verify maintenance error:", error.message);
+
+            return res.status(500).json({
+                message: "Failed to submit maintenance verification",
+            });
+
+        } finally {
+            if (client) {
+                client.release();
+            }
+        }
+    }
+);
+
+
 
 module.exports = router;

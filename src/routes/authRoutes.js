@@ -552,6 +552,159 @@ router.post(
     }
 );
 
+// ==========================================
+// CHANGE PASSWORD VALIDATION
+// ==========================================
+
+const changePasswordSchema = z.object({
+    currentPassword: z.string()
+        .min(1, "Current password is required")
+        .refine(
+            (value) => Buffer.byteLength(value, "utf8") <= 72,
+            "Invalid current password"
+        ),
+
+    newPassword: z.string()
+        .min(8, "New password must have at least 8 characters")
+        .refine(
+            (value) => Buffer.byteLength(value, "utf8") <= 72,
+            "New password cannot exceed 72 bytes"
+        ),
+}).strict().refine(
+    (data) => data.currentPassword !== data.newPassword,
+    {
+        message: "New password must be different from current password",
+        path: ["newPassword"],
+    }
+);
+
+
+// ==========================================
+// CHANGE PASSWORD
+// ==========================================
+
+router.put("/change-password", requireAuth, async (req, res) => {
+    const validation = changePasswordSchema.safeParse(req.body);
+
+    if (!validation.success) {
+        return res.status(400).json({
+            message: "Password validation failed",
+            errors: validation.error.issues.map((issue) => ({
+                field: issue.path.join("."),
+                message: issue.message,
+            })),
+        });
+    }
+
+    const { currentPassword, newPassword } = validation.data;
+
+    let client;
+    let transactionStarted = false;
+
+    try {
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+        transactionStarted = true;
+
+        // Retrieve and lock the authenticated user's account.
+        const userResult = await client.query(
+            `SELECT id, password_hash
+             FROM users
+             WHERE id = $1
+               AND is_active = TRUE
+             FOR UPDATE`,
+            [req.session.userId]
+        );
+
+        const user = userResult.rows[0];
+
+        if (!user) {
+            await client.query("ROLLBACK");
+            transactionStarted = false;
+
+            return res.status(401).json({
+                message: "User account is no longer available",
+            });
+        }
+
+        // Verify the current password.
+        const passwordMatches = await bcrypt.compare(
+            currentPassword,
+            user.password_hash
+        );
+
+        if (!passwordMatches) {
+            await client.query("ROLLBACK");
+            transactionStarted = false;
+
+            return res.status(400).json({
+                message: "Current password is incorrect",
+            });
+        }
+
+        // Hash the new password.
+        const newPasswordHash = await bcrypt.hash(
+            newPassword,
+            12
+        );
+
+        // Update the password.
+        await client.query(
+            `UPDATE users
+             SET password_hash = $1,
+                 updated_at = NOW()
+             WHERE id = $2`,
+            [newPasswordHash, user.id]
+        );
+
+        // Invalidate outstanding password-reset tokens.
+        await client.query(
+            `DELETE FROM password_reset_tokens
+             WHERE user_id = $1`,
+            [user.id]
+        );
+
+        // Invalidate other login sessions, keeping this session active.
+        await client.query(
+            `DELETE FROM user_sessions
+             WHERE sess->>'userId' = $1
+               AND sid <> $2`,
+            [String(user.id), req.sessionID]
+        );
+
+        await client.query("COMMIT");
+        transactionStarted = false;
+
+        return res.status(200).json({
+            message: "Password changed successfully",
+        });
+
+    } catch (error) {
+        if (client && transactionStarted) {
+            try {
+                await client.query("ROLLBACK");
+            } catch (rollbackError) {
+                console.error(
+                    "Change password rollback failed:",
+                    rollbackError.message
+                );
+            }
+        }
+
+        console.error("Change password error:", error.message);
+
+        return res.status(500).json({
+            message: "Failed to change password",
+        });
+
+    } finally {
+        if (client) {
+            client.release();
+        }
+    }
+});
+
 
 // ==========================================
 // PROFILE UPDATE VALIDATION
