@@ -32,6 +32,13 @@ const managerInvitationRoutes = require("./routes/managerInvitationRoutes");
 const managerRoutes = require("./routes/managerRoutes");
 const unitRoutes = require("./routes/unitRoutes");
 const tenantInvitationRoutes = require("./routes/tenantInvitationRoutes");
+const adminDashboardRoutes = require("./routes/adminDashboardRoutes");
+const adminLandlordInvitationRoutes = require(
+    "./routes/adminLandlordInvitationRoutes"
+);
+const landlordInvitationRoutes = require(
+    "./routes/landlordInvitationRoutes"
+);
 const tenantRoutes = require("./routes/tenantRoutes");
 const leaseRoutes = require("./routes/leaseRoutes");
 
@@ -46,6 +53,7 @@ const maintenanceRoutes = require("./routes/maintenanceRoutes");
 const mpesaCallbackRoutes = require("./routes/mpesaCallbackRoutes");
 
 const settingsRoutes = require("./routes/settingsRoutes");
+const supportRoutes = require("./routes/supportRoutes");
 
 const app = express();
 
@@ -136,6 +144,17 @@ app.use((req, res, next) => {
 });
 
 
+// ==========================================
+// DISABLE PUBLIC LANDLORD REGISTRATION
+// ==========================================
+
+app.post("/api/auth/register", (req, res) => {
+    return res.status(410).json({
+        message: "Public registration is disabled. A valid landlord invitation is required.",
+        code: "INVITATION_REQUIRED",
+    });
+});
+
 
 
 
@@ -147,9 +166,13 @@ app.use("/api/maintenance", maintenanceRoutes);
 app.use("/api/auth", authRoutes);
 app.use("/api/settings", settingsRoutes);
 app.use("/api/manager", managerRoutes);
+app.use("/api/support", supportRoutes);
 
 app.use("/api/landlord/financial", landlordFinancialRoutes);
 app.use("/api/landlord/dashboard", landlordDashboardRoutes);
+app.use("/api/admin/dashboard", adminDashboardRoutes);
+app.use("/api/landlord-invitations", landlordInvitationRoutes);
+app.use("/api/admin/landlord-invitations", adminLandlordInvitationRoutes);
 app.use("/api/properties", propertyRoutes);
 
 app.use("/api/manager-invitations", managerInvitationRoutes);
