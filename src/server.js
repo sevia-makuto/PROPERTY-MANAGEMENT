@@ -39,6 +39,10 @@ const adminLandlordInvitationRoutes = require(
 const landlordInvitationRoutes = require(
     "./routes/landlordInvitationRoutes"
 );
+
+const adminUserRoutes = require("./routes/adminUserRoutes");
+
+
 const tenantRoutes = require("./routes/tenantRoutes");
 const leaseRoutes = require("./routes/leaseRoutes");
 
@@ -50,6 +54,17 @@ const paymentReversalRoutes = require("./routes/paymentReversalRoutes");
 
 const notificationRoutes = require("./routes/notificationRoutes");
 const maintenanceRoutes = require("./routes/maintenanceRoutes");
+const maintenanceExpenseRoutes = require(
+    "./routes/maintenanceExpenseRoutes"
+);
+const maintenanceAttachmentRoutes = require(
+    "./routes/maintenanceAttachmentRoutes"
+);
+const auditRoutes = require("./routes/auditRoutes");
+
+
+
+
 const mpesaCallbackRoutes = require("./routes/mpesaCallbackRoutes");
 
 const settingsRoutes = require("./routes/settingsRoutes");
@@ -162,10 +177,21 @@ app.post("/api/auth/register", (req, res) => {
 // APPLICATION ROUTES
 // ==========================================
 app.use("/api/notifications", notificationRoutes);
+
 app.use("/api/maintenance", maintenanceRoutes);
+
+app.use("/api/maintenance", maintenanceExpenseRoutes);
+
+app.use("/api/maintenance", maintenanceAttachmentRoutes);
+
+
+
 app.use("/api/auth", authRoutes);
+
 app.use("/api/settings", settingsRoutes);
+
 app.use("/api/manager", managerRoutes);
+
 app.use("/api/support", supportRoutes);
 
 app.use("/api/landlord/financial", landlordFinancialRoutes);
@@ -173,8 +199,10 @@ app.use("/api/landlord/dashboard", landlordDashboardRoutes);
 app.use("/api/admin/dashboard", adminDashboardRoutes);
 app.use("/api/landlord-invitations", landlordInvitationRoutes);
 app.use("/api/admin/landlord-invitations", adminLandlordInvitationRoutes);
-app.use("/api/properties", propertyRoutes);
 
+app.use("/api/admin/users", adminUserRoutes);
+app.use("/api/properties", propertyRoutes);
+app.use("/api/audit-logs", auditRoutes);
 app.use("/api/manager-invitations", managerInvitationRoutes);
 
 app.use("/api/tenant-invitations", tenantInvitationRoutes);
@@ -187,11 +215,13 @@ app.use("/api/tenant/financial", tenantFinancialRoutes);
 
 app.use("/api/payment-reversals", paymentReversalRoutes);
 
-// Tenant routes
-app.use("/api", tenantRoutes);
 
 // Unit routes
 app.use("/api", unitRoutes);
+// Tenant routes
+app.use("/api", tenantRoutes);
+
+
 
 // ==========================================
 // HOME ROUTE

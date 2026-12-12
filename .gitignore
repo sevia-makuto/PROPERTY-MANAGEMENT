@@ -1,2 +1,4 @@
 .env
 node_modules/
+# Private maintenance uploads
+private_uploads/

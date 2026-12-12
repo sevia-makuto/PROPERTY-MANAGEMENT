@@ -534,6 +534,7 @@ const updatePropertySchema = z.object({
     (data) => Object.keys(data).length > 0,
     "At least one property field must be provided"
 );
+
 router.patch(
     "/:id",
     requireAuth,
@@ -564,11 +565,18 @@ router.patch(
 
         const updates = validation.data;
 
+        let client;
+
         try {
+            client = await pool.connect();
+
+            await client.query("BEGIN");
+
             let landlordId = null;
 
+            // 1. Resolve landlord profile.
             if (req.session.role === "landlord") {
-                const landlordResult = await pool.query(
+                const landlordResult = await client.query(
                     `SELECT id
                      FROM landlord_profiles
                      WHERE user_id = $1`,
@@ -576,6 +584,8 @@ router.patch(
                 );
 
                 if (landlordResult.rows.length === 0) {
+                    await client.query("ROLLBACK");
+
                     return res.status(403).json({
                         message: "Landlord profile not found",
                     });
@@ -584,23 +594,28 @@ router.patch(
                 landlordId = landlordResult.rows[0].id;
             }
 
-            // Confirm that the property exists and is editable.
-            const existingResult = await pool.query(
-                `SELECT id
+            // 2. Retrieve and lock the active property.
+            const existingResult = await client.query(
+                `SELECT *
                  FROM properties
                  WHERE id = $1
                  AND ($2::uuid IS NULL OR landlord_id = $2)
-                 AND is_active = TRUE`,
+                 AND is_active = TRUE
+                 FOR UPDATE`,
                 [propertyId, landlordId]
             );
 
             if (existingResult.rows.length === 0) {
+                await client.query("ROLLBACK");
+
                 return res.status(404).json({
                     message: "Active property not found",
                 });
             }
 
-            // Build the UPDATE query from an allowlist of column names.
+            const existingProperty = existingResult.rows[0];
+
+            // 3. Build UPDATE query using allowed column names.
             const allowedFields = {
                 property_name: "property_name",
                 description: "description",
@@ -610,7 +625,6 @@ router.patch(
             };
 
             const fields = Object.keys(updates);
-
             const setClauses = [];
             const values = [];
 
@@ -640,26 +654,77 @@ router.patch(
                 `;
             }
 
-            updateQuery += `
-                RETURNING *
-            `;
+            updateQuery += " RETURNING *";
 
-            const result = await pool.query(updateQuery, values);
+            // 4. Update the property.
+            const updateResult = await client.query(
+                updateQuery,
+                values
+            );
+
+            const updatedProperty = updateResult.rows[0];
+
+            // 5. Record the update in the audit log.
+            await createAuditLog(
+                {
+                    userId: req.session.userId,
+                    action: "PROPERTY_UPDATED",
+                    entityType: "property",
+                    entityId: propertyId,
+                    details: {
+                        propertyName: updatedProperty.property_name,
+                        updatedByRole: req.session.role,
+                        changes: fields.reduce((result, field) => {
+                            result[field] = {
+                                old: existingProperty[field],
+                                new: updatedProperty[field],
+                            };
+
+                            return result;
+                        }, {}),
+                    },
+                },
+                client
+            );
+
+            // 6. Commit transaction.
+            await client.query("COMMIT");
 
             return res.status(200).json({
                 message: "Property updated successfully",
-                property: result.rows[0],
+                property: updatedProperty,
             });
 
         } catch (error) {
-            console.error("Update property error:", error.message);
+
+            if (client) {
+                try {
+                    await client.query("ROLLBACK");
+                } catch (rollbackError) {
+                    console.error(
+                        "Property update rollback error:",
+                        rollbackError.message
+                    );
+                }
+            }
+
+            console.error(
+                "Update property error:",
+                error.message
+            );
 
             return res.status(500).json({
                 message: "Failed to update property",
             });
+
+        } finally {
+            if (client) {
+                client.release();
+            }
         }
     }
 );
+
 
 router.patch(
     "/:id/archive",
@@ -682,7 +747,6 @@ router.patch(
 
             let landlordId = null;
 
-            // Identify the landlord making the request.
             if (req.session.role === "landlord") {
                 const landlordResult = await client.query(
                     `SELECT id
@@ -702,9 +766,9 @@ router.patch(
                 landlordId = landlordResult.rows[0].id;
             }
 
-            // Find and lock the property.
+            // Lock the property and verify ownership.
             const propertyResult = await client.query(
-                `SELECT id, is_active
+                `SELECT id, property_name, is_active
                  FROM properties
                  WHERE id = $1
                  AND ($2::uuid IS NULL OR landlord_id = $2)
@@ -720,7 +784,9 @@ router.patch(
                 });
             }
 
-            if (!propertyResult.rows[0].is_active) {
+            const property = propertyResult.rows[0];
+
+            if (!property.is_active) {
                 await client.query("ROLLBACK");
 
                 return res.status(409).json({
@@ -728,7 +794,7 @@ router.patch(
                 });
             }
 
-            // Check for active or scheduled leases.
+            // Prevent archiving when active or scheduled leases exist.
             const leaseResult = await client.query(
                 `SELECT l.id
                  FROM leases l
@@ -747,7 +813,7 @@ router.patch(
                 });
             }
 
-            // Check for active tenant associations.
+            // Prevent archiving when active tenant associations exist.
             const tenantResult = await client.query(
                 `SELECT id
                  FROM property_tenants
@@ -775,15 +841,41 @@ router.patch(
                 [propertyId]
             );
 
+            const archivedProperty = updateResult.rows[0];
+
+            // Record the archive event in the same transaction.
+            await createAuditLog(
+                {
+                    userId: req.session.userId,
+                    action: "PROPERTY_ARCHIVED",
+                    entityType: "property",
+                    entityId: propertyId,
+                    details: {
+                        propertyName: property.property_name,
+                        previousStatus: "active",
+                        newStatus: "archived",
+                        archivedByRole: req.session.role,
+                    },
+                },
+                client
+            );
+
             await client.query("COMMIT");
 
             return res.status(200).json({
                 message: "Property archived successfully",
-                property: updateResult.rows[0],
+                property: archivedProperty,
             });
 
         } catch (error) {
-            await client.query("ROLLBACK");
+            try {
+                await client.query("ROLLBACK");
+            } catch (rollbackError) {
+                console.error(
+                    "Archive rollback error:",
+                    rollbackError.message
+                );
+            }
 
             console.error("Archive property error:", error.message);
 
@@ -796,6 +888,7 @@ router.patch(
         }
     }
 );
+
 
 router.patch(
     "/:id/restore",
@@ -818,7 +911,6 @@ router.patch(
 
             let landlordId = null;
 
-            // Identify the landlord making the request.
             if (req.session.role === "landlord") {
                 const landlordResult = await client.query(
                     `SELECT id
@@ -838,9 +930,9 @@ router.patch(
                 landlordId = landlordResult.rows[0].id;
             }
 
-            // Find and lock the property.
+            // Lock the property and verify ownership.
             const propertyResult = await client.query(
-                `SELECT id, is_active
+                `SELECT id, property_name, is_active
                  FROM properties
                  WHERE id = $1
                  AND ($2::uuid IS NULL OR landlord_id = $2)
@@ -856,7 +948,9 @@ router.patch(
                 });
             }
 
-            if (propertyResult.rows[0].is_active) {
+            const property = propertyResult.rows[0];
+
+            if (property.is_active) {
                 await client.query("ROLLBACK");
 
                 return res.status(409).json({
@@ -874,15 +968,41 @@ router.patch(
                 [propertyId]
             );
 
+            const restoredProperty = updateResult.rows[0];
+
+            // Record the restore event in the same transaction.
+            await createAuditLog(
+                {
+                    userId: req.session.userId,
+                    action: "PROPERTY_RESTORED",
+                    entityType: "property",
+                    entityId: propertyId,
+                    details: {
+                        propertyName: property.property_name,
+                        previousStatus: "archived",
+                        newStatus: "active",
+                        restoredByRole: req.session.role,
+                    },
+                },
+                client
+            );
+
             await client.query("COMMIT");
 
             return res.status(200).json({
                 message: "Property restored successfully",
-                property: updateResult.rows[0],
+                property: restoredProperty,
             });
 
         } catch (error) {
-            await client.query("ROLLBACK");
+            try {
+                await client.query("ROLLBACK");
+            } catch (rollbackError) {
+                console.error(
+                    "Restore rollback error:",
+                    rollbackError.message
+                );
+            }
 
             console.error("Restore property error:", error.message);
 
@@ -895,6 +1015,7 @@ router.patch(
         }
     }
 );
+
 
 const managerInvitationSchema = z.object({
     email: z.string()
@@ -1167,15 +1288,14 @@ router.post(
 
 
 
+
 router.delete(
     "/:id/managers/:managerId",
     requireAuth,
     requireRole("landlord", "platform_admin"),
     async (req, res) => {
-
         const { id: propertyId, managerId } = req.params;
 
-        // 1. Validate UUIDs
         const propertyValidation = z.uuid().safeParse(propertyId);
         const managerValidation = z.uuid().safeParse(managerId);
 
@@ -1192,11 +1312,9 @@ router.delete(
 
             await client.query("BEGIN");
 
-            // 2. Verify property ownership
             let propertyResult;
 
             if (req.session.role === "landlord") {
-
                 const landlordResult = await client.query(
                     `SELECT id
                      FROM landlord_profiles
@@ -1215,7 +1333,7 @@ router.delete(
                 const landlordId = landlordResult.rows[0].id;
 
                 propertyResult = await client.query(
-                    `SELECT id
+                    `SELECT id, property_name
                      FROM properties
                      WHERE id = $1
                      AND landlord_id = $2
@@ -1224,9 +1342,8 @@ router.delete(
                 );
 
             } else {
-
                 propertyResult = await client.query(
-                    `SELECT id
+                    `SELECT id, property_name
                      FROM properties
                      WHERE id = $1
                      FOR UPDATE`,
@@ -1242,7 +1359,27 @@ router.delete(
                 });
             }
 
-            // 3. Revoke the active assignment
+            const property = propertyResult.rows[0];
+
+            // Retrieve the manager's details for the audit record.
+            const managerResult = await client.query(
+                `SELECT id, full_name, email
+                 FROM users
+                 WHERE id = $1`,
+                [managerId]
+            );
+
+            if (managerResult.rows.length === 0) {
+                await client.query("ROLLBACK");
+
+                return res.status(404).json({
+                    message: "Manager account not found",
+                });
+            }
+
+            const manager = managerResult.rows[0];
+
+            // Revoke the active assignment.
             const revokeResult = await client.query(
                 `UPDATE property_managers
                  SET revoked_at = NOW(),
@@ -1273,25 +1410,50 @@ router.delete(
                 });
             }
 
-            // 4. Commit the transaction
+            const assignment = revokeResult.rows[0];
+
+            // Record revocation in the same transaction.
+            await createAuditLog(
+                {
+                    userId: req.session.userId,
+                    action: "MANAGER_REVOKED",
+                    entityType: "property_manager_assignment",
+                    entityId: assignment.id,
+                    details: {
+                        propertyId: property.id,
+                        propertyName: property.property_name,
+                        managerUserId: manager.id,
+                        managerName: manager.full_name,
+                        managerEmail: manager.email,
+                        revokedByRole: req.session.role,
+                    },
+                },
+                client
+            );
+
             await client.query("COMMIT");
 
             return res.status(200).json({
                 message: "Property manager assignment revoked successfully",
-                assignment: revokeResult.rows[0],
+                assignment,
             });
 
         } catch (error) {
-
             if (client) {
                 try {
                     await client.query("ROLLBACK");
                 } catch (rollbackError) {
-                    console.error("Rollback error:", rollbackError.message);
+                    console.error(
+                        "Rollback error:",
+                        rollbackError.message
+                    );
                 }
             }
 
-            console.error("Revoke manager assignment error:", error.message);
+            console.error(
+                "Revoke manager assignment error:",
+                error.message
+            );
 
             return res.status(500).json({
                 message: "Failed to revoke manager assignment",
@@ -1304,6 +1466,7 @@ router.delete(
         }
     }
 );
+
 
 
 router.post(
