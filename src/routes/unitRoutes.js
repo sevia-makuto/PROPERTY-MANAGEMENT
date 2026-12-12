@@ -269,6 +269,114 @@ router.get(
     }
 );
 
+// ==========================================
+// GET ALL UNITS (PLATFORM ADMIN OVERSIGHT)
+// ==========================================
+
+router.get(
+    "/units",
+    requireAuth,
+    requireRole("platform_admin"),
+    async (req, res) => {
+
+        // 1. Read and validate filters
+        const status = req.query.status || "all";
+        const search = (req.query.q || "").trim();
+
+        const allowedStatuses = [
+            "active",
+            "maintenance",
+            "inactive",
+            "archived",
+            "all",
+        ];
+
+        if (!allowedStatuses.includes(status)) {
+            return res.status(400).json({
+                message: "Invalid unit status filter",
+            });
+        }
+
+        try {
+
+            // 2. Retrieve units across all properties
+            const result = await pool.query(
+                `SELECT
+                    u.id,
+                    u.property_id,
+                    u.unit_number,
+                    u.monthly_rent,
+                    u.description,
+                    u.status,
+                    u.created_at,
+                    u.updated_at,
+
+                    p.property_name,
+                    p.address,
+                    p.town,
+                    p.county,
+                    p.is_active AS property_is_active,
+
+                    lp.id AS landlord_profile_id,
+                    usr.id AS landlord_user_id,
+                    usr.full_name AS landlord_name,
+                    usr.email AS landlord_email
+
+                FROM units u
+
+                JOIN properties p
+                    ON p.id = u.property_id
+
+                JOIN landlord_profiles lp
+                    ON lp.id = p.landlord_id
+
+                JOIN users usr
+                    ON usr.id = lp.user_id
+
+                WHERE
+                    ($1 = 'all' OR u.status = $1)
+
+                    AND (
+                        $2 = ''
+                        OR u.unit_number ILIKE '%' || $2 || '%'
+                        OR p.property_name ILIKE '%' || $2 || '%'
+                        OR p.address ILIKE '%' || $2 || '%'
+                        OR p.town ILIKE '%' || $2 || '%'
+                        OR p.county ILIKE '%' || $2 || '%'
+                        OR usr.full_name ILIKE '%' || $2 || '%'
+                        OR usr.email ILIKE '%' || $2 || '%'
+                    )
+
+                ORDER BY
+                    p.property_name ASC,
+                    u.unit_number ASC`,
+                [status, search]
+            );
+
+            // 3. Return all matching units
+            return res.status(200).json({
+                message: "All units retrieved successfully",
+                status_filter: status,
+                search,
+                count: result.rows.length,
+                units: result.rows,
+            });
+
+        } catch (error) {
+
+            console.error(
+                "Get all units error:",
+                error.message
+            );
+
+            return res.status(500).json({
+                message: "An internal server error occurred",
+            });
+        }
+    }
+);
+
+
 router.get(
     "/units/:id",
     requireAuth,
