@@ -728,7 +728,25 @@ const updateLandlordProfileSchema = z.object({
         .default(""),
 });
 
+
 const updateTenantProfileSchema = z.object({
+    full_name: z.string()
+        .trim()
+        .min(3, "Full name must have at least 3 characters")
+        .max(100, "Full name cannot exceed 100 characters"),
+
+    phone: z.string()
+        .trim()
+        .min(7, "Phone number must have at least 7 characters")
+        .max(20, "Phone number cannot exceed 20 characters"),
+
+    emergency_contact: z.string()
+        .trim()
+        .max(100, "Emergency contact cannot exceed 100 characters")
+        .optional()
+        .default(""),
+});
+const updateAdminProfileSchema = z.object({
     full_name: z.string()
         .trim()
         .min(3, "Full name must have at least 3 characters")
@@ -901,6 +919,9 @@ router.patch("/profile", requireAuth, async (req, res) => {
         validation = updateTenantProfileSchema.safeParse(req.body);
     } else if (role === "property_manager") {
         validation = updateManagerProfileSchema.safeParse(req.body);
+    }else if(role ==="platform_admin"){
+            validation = updateAdminProfileSchema.safeParse(req.body);
+
     } else {
         return res.status(403).json({
             message: "Your account is not permitted to edit this profile.",

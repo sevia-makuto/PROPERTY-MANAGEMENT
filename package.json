@@ -5,7 +5,10 @@
   "main": "index.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
-    "dev": "nodemon src/server.js"
+    "dev": "nodemon src/server.js",
+    "db:migrate:create": "node-pg-migrate create --migrations-dir database/migrations/active",
+    "db:migrate:up": "node-pg-migrate up --config-file database/pgmigrate.config.mjs",
+    "db:migrate:down": "node-pg-migrate down --config-file database/pgmigrate.config.mjs"
   },
   "keywords": [],
   "author": "",
@@ -22,9 +25,13 @@
     "express-session": "^1.19.0",
     "express-slow-down": "^3.1.1",
     "helmet": "^8.3.0",
+    "mammoth": "^1.13.1",
     "multer": "^2.5.0",
     "node-cron": "^4.6.0",
+    "node-pg-migrate": "^9.0.1",
     "nodemailer": "^10.6.6",
+    "openai": "^7.74.0",
+    "pdf-parse": "^2.4.5",
     "pg": "^8.23.1",
     "resend": "^6.42.0",
     "zod": "^4.6.7"

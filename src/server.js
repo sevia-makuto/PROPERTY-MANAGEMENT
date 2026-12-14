@@ -42,7 +42,6 @@ const landlordInvitationRoutes = require(
 
 const adminUserRoutes = require("./routes/adminUserRoutes");
 
-
 const tenantRoutes = require("./routes/tenantRoutes");
 const leaseRoutes = require("./routes/leaseRoutes");
 
@@ -62,13 +61,15 @@ const maintenanceAttachmentRoutes = require(
 );
 const auditRoutes = require("./routes/auditRoutes");
 
-
-
-
 const mpesaCallbackRoutes = require("./routes/mpesaCallbackRoutes");
 
 const settingsRoutes = require("./routes/settingsRoutes");
 const supportRoutes = require("./routes/supportRoutes");
+
+const knowledgeRoutes = require("./knowledge/knowledge.routes");
+
+// Manageasy AI routes
+const aiRoutes = require("./ai/ai.routes");
 
 const app = express();
 
@@ -78,7 +79,6 @@ const app = express();
 
 app.use(helmet());
 
-// Log requests before other middleware can reject them.
 app.use(apiRequestLogger);
 
 // ==========================================
@@ -126,8 +126,6 @@ app.use(sessionMiddleware);
 // CSRF TOKEN ENDPOINT
 // ==========================================
 
-
-
 app.get("/api/auth/csrf-token", (req, res) => {
     const csrfToken = generateToken(req);
 
@@ -158,7 +156,6 @@ app.use((req, res, next) => {
     });
 });
 
-
 // ==========================================
 // DISABLE PUBLIC LANDLORD REGISTRATION
 // ==========================================
@@ -170,12 +167,10 @@ app.post("/api/auth/register", (req, res) => {
     });
 });
 
-
-
-
 // ==========================================
 // APPLICATION ROUTES
 // ==========================================
+
 app.use("/api/notifications", notificationRoutes);
 
 app.use("/api/maintenance", maintenanceRoutes);
@@ -184,8 +179,6 @@ app.use("/api/maintenance", maintenanceExpenseRoutes);
 
 app.use("/api/maintenance", maintenanceAttachmentRoutes);
 
-
-
 app.use("/api/auth", authRoutes);
 
 app.use("/api/settings", settingsRoutes);
@@ -193,6 +186,11 @@ app.use("/api/settings", settingsRoutes);
 app.use("/api/manager", managerRoutes);
 
 app.use("/api/support", supportRoutes);
+
+app.use("/api/knowledge", knowledgeRoutes);
+
+// Manageasy AI
+app.use("/api/ai", aiRoutes);
 
 app.use("/api/landlord/financial", landlordFinancialRoutes);
 app.use("/api/landlord/dashboard", landlordDashboardRoutes);
@@ -215,13 +213,11 @@ app.use("/api/tenant/financial", tenantFinancialRoutes);
 
 app.use("/api/payment-reversals", paymentReversalRoutes);
 
-
 // Unit routes
 app.use("/api", unitRoutes);
+
 // Tenant routes
 app.use("/api", tenantRoutes);
-
-
 
 // ==========================================
 // HOME ROUTE
