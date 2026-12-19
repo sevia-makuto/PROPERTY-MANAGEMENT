@@ -2,8 +2,7 @@
 const pool = require("../config/db");
 
 /**
- * Returns properties actively assigned to a manager.
- * A manager can only access properties with a non-revoked assignment.
+ * Returns properties approved and actively assigned to a manager.
  */
 async function getManagerProperties(managerUserId) {
     const query = `
@@ -19,6 +18,7 @@ async function getManagerProperties(managerUserId) {
         INNER JOIN properties p
             ON p.id = pm.property_id
         WHERE pm.manager_user_id = $1
+          AND pm.status = 'approved'
           AND pm.revoked_at IS NULL
           AND p.is_active = TRUE
         ORDER BY pm.assigned_at DESC
@@ -30,7 +30,8 @@ async function getManagerProperties(managerUserId) {
 }
 
 /**
- * Returns dashboard statistics for the manager's active properties.
+ * Returns dashboard statistics for the manager's
+ * approved and active property assignments.
  */
 async function getManagerDashboardStats(managerUserId) {
     const query = `
@@ -40,6 +41,7 @@ async function getManagerDashboardStats(managerUserId) {
             INNER JOIN property_managers pm
                 ON pm.property_id = p.id
             WHERE pm.manager_user_id = $1
+              AND pm.status = 'approved'
               AND pm.revoked_at IS NULL
               AND p.is_active = TRUE
         ),
@@ -178,7 +180,8 @@ async function getManagerDashboardStats(managerUserId) {
 }
 
 /**
- * Returns recent payments belonging to the manager's properties.
+ * Returns recent payments belonging to properties
+ * with approved and non-revoked manager assignments.
  */
 async function getManagerRecentPayments(managerUserId, limit = 5) {
     const query = `
@@ -198,6 +201,7 @@ async function getManagerRecentPayments(managerUserId, limit = 5) {
         INNER JOIN property_managers pm
             ON pm.property_id = p.property_id
            AND pm.manager_user_id = $1
+           AND pm.status = 'approved'
            AND pm.revoked_at IS NULL
 
         INNER JOIN tenant_profiles tp
@@ -236,7 +240,8 @@ async function getManagerRecentPayments(managerUserId, limit = 5) {
 
 /**
  * Returns recent audit events created by the manager.
- * Events are restricted to properties currently assigned to them.
+ * Events are restricted to properties currently assigned
+ * through an approved and non-revoked assignment.
  */
 async function getManagerRecentActivities(managerUserId, limit = 5) {
     const query = `
@@ -252,17 +257,16 @@ async function getManagerRecentActivities(managerUserId, limit = 5) {
 
         WHERE al.user_id = $1
 
-          AND (
-              EXISTS (
-                  SELECT 1
-                  FROM property_managers pm
-                  WHERE pm.manager_user_id = $1
-                    AND pm.revoked_at IS NULL
-                    AND (
-                        al.details ->> 'propertyId' = pm.property_id::text
-                        OR al.entity_id = pm.property_id
-                    )
-              )
+          AND EXISTS (
+              SELECT 1
+              FROM property_managers pm
+              WHERE pm.manager_user_id = $1
+                AND pm.status = 'approved'
+                AND pm.revoked_at IS NULL
+                AND (
+                    al.details ->> 'propertyId' = pm.property_id::text
+                    OR al.entity_id = pm.property_id
+                )
           )
 
         ORDER BY al.created_at DESC

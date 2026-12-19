@@ -1,4 +1,3 @@
-
 const express = require("express");
 const { z } = require("zod");
 
@@ -24,6 +23,13 @@ const userFiltersSchema = z.object({
 
 const accountStatusSchema = z.object({
     is_active: z.boolean(),
+});
+
+const landlordRejectionSchema = z.object({
+    reason: z.string()
+        .trim()
+        .min(5, "Please provide a rejection reason of at least 5 characters.")
+        .max(500, "The rejection reason cannot exceed 500 characters."),
 });
 
 // All routes are restricted to authenticated Platform Admins.
@@ -67,6 +73,10 @@ router.get("/", async (req, res) => {
                 u.phone,
                 u.role,
                 u.is_active,
+                u.approval_status,
+                u.approved_by,
+                u.approved_at,
+                u.rejection_reason,
                 u.created_at,
                 u.updated_at,
                 lp.id AS landlord_profile_id
@@ -100,6 +110,49 @@ router.get("/", async (req, res) => {
 });
 
 // ==========================================
+// GET PENDING LANDLORD APPLICATIONS
+// GET /api/admin/users/pending-landlords
+// ==========================================
+
+router.get("/pending-landlords", async (req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT
+                u.id,
+                u.full_name,
+                u.email,
+                COALESCE(lp.phone, u.phone) AS phone,
+                lp.address,
+                u.is_active,
+                u.approval_status,
+                u.created_at
+             FROM users u
+             LEFT JOIN landlord_profiles lp
+                ON lp.user_id = u.id
+             WHERE u.role = 'landlord'
+               AND u.approval_status = 'pending'
+             ORDER BY u.created_at ASC
+             LIMIT 100`
+        );
+
+        return res.status(200).json({
+            message: "Pending landlord applications retrieved successfully.",
+            total: result.rows.length,
+            applications: result.rows,
+        });
+    } catch (error) {
+        console.error(
+            "Get pending landlord applications error:",
+            error.message
+        );
+
+        return res.status(500).json({
+            message: "Unable to retrieve pending landlord applications.",
+        });
+    }
+});
+
+// ==========================================
 // GET ONE PLATFORM USER WITH FULL DETAILS
 // GET /api/admin/users/:id
 // ==========================================
@@ -126,6 +179,10 @@ router.get("/:id", async (req, res) => {
                 phone,
                 role,
                 is_active,
+                approval_status,
+                approved_by,
+                approved_at,
+                rejection_reason,
                 created_at,
                 updated_at
              FROM users
@@ -190,8 +247,8 @@ router.get("/:id", async (req, res) => {
                     p.town,
                     p.is_active AS property_is_active,
                     CASE
-                        WHEN pm.revoked_at IS NULL THEN 'active'
-                        ELSE 'revoked'
+                        WHEN pm.revoked_at IS NOT NULL THEN 'revoked'
+                        ELSE pm.status
                     END AS assignment_status
                  FROM property_managers pm
                  INNER JOIN properties p
@@ -327,6 +384,252 @@ router.get("/:id", async (req, res) => {
         return res.status(500).json({
             message: "Unable to retrieve user details.",
         });
+    }
+});
+
+// ==========================================
+// APPROVE LANDLORD APPLICATION
+// PATCH /api/admin/users/:id/approve
+// ==========================================
+
+router.patch("/:id/approve", async (req, res) => {
+    const idValidation = userIdSchema.safeParse(req.params.id);
+
+    if (!idValidation.success) {
+        return res.status(400).json({
+            message: "Invalid user ID.",
+        });
+    }
+
+    const targetUserId = req.params.id;
+    const adminId = req.session.userId;
+    const client = await pool.connect();
+
+    try {
+        await client.query("BEGIN");
+
+        const userResult = await client.query(
+            `SELECT id, full_name, email, role, approval_status
+             FROM users
+             WHERE id = $1
+             FOR UPDATE`,
+            [targetUserId]
+        );
+
+        if (userResult.rows.length === 0) {
+            await client.query("ROLLBACK");
+
+            return res.status(404).json({
+                message: "User not found.",
+            });
+        }
+
+        const targetUser = userResult.rows[0];
+
+        if (targetUser.role !== "landlord") {
+            await client.query("ROLLBACK");
+
+            return res.status(409).json({
+                message: "Only landlord accounts can be approved through this endpoint.",
+            });
+        }
+
+        if (targetUser.approval_status !== "pending") {
+            await client.query("ROLLBACK");
+
+            return res.status(409).json({
+                message: "This landlord application is not pending review.",
+                approval_status: targetUser.approval_status,
+            });
+        }
+
+        const updateResult = await client.query(
+            `UPDATE users
+             SET approval_status = 'approved',
+                 approved_by = $1,
+                 approved_at = NOW(),
+                 rejection_reason = NULL,
+                 updated_at = NOW()
+             WHERE id = $2
+             RETURNING
+                id,
+                full_name,
+                email,
+                role,
+                is_active,
+                approval_status,
+                approved_by,
+                approved_at,
+                rejection_reason,
+                updated_at`,
+            [adminId, targetUserId]
+        );
+
+        const updatedUser = updateResult.rows[0];
+
+        await createAuditLog(
+            {
+                userId: adminId,
+                action: "landlord_application_approved",
+                entityType: "user",
+                entityId: targetUserId,
+                details: {
+                    target_name: targetUser.full_name,
+                    target_email: targetUser.email,
+                    previous_status: targetUser.approval_status,
+                    new_status: "approved",
+                },
+            },
+            client
+        );
+
+        await client.query("COMMIT");
+
+        return res.status(200).json({
+            message: "Landlord application approved successfully.",
+            user: updatedUser,
+        });
+    } catch (error) {
+        await client.query("ROLLBACK");
+
+        console.error(
+            "Approve landlord application error:",
+            error.message
+        );
+
+        return res.status(500).json({
+            message: "Unable to approve landlord application.",
+        });
+    } finally {
+        client.release();
+    }
+});
+
+// ==========================================
+// REJECT LANDLORD APPLICATION
+// PATCH /api/admin/users/:id/reject
+// ==========================================
+
+router.patch("/:id/reject", async (req, res) => {
+    const idValidation = userIdSchema.safeParse(req.params.id);
+    const bodyValidation = landlordRejectionSchema.safeParse(req.body);
+
+    if (!idValidation.success) {
+        return res.status(400).json({
+            message: "Invalid user ID.",
+        });
+    }
+
+    if (!bodyValidation.success) {
+        return res.status(400).json({
+            message: "Please provide a valid rejection reason.",
+            errors: bodyValidation.error.flatten(),
+        });
+    }
+
+    const targetUserId = req.params.id;
+    const adminId = req.session.userId;
+    const { reason } = bodyValidation.data;
+    const client = await pool.connect();
+
+    try {
+        await client.query("BEGIN");
+
+        const userResult = await client.query(
+            `SELECT id, full_name, email, role, approval_status
+             FROM users
+             WHERE id = $1
+             FOR UPDATE`,
+            [targetUserId]
+        );
+
+        if (userResult.rows.length === 0) {
+            await client.query("ROLLBACK");
+
+            return res.status(404).json({
+                message: "User not found.",
+            });
+        }
+
+        const targetUser = userResult.rows[0];
+
+        if (targetUser.role !== "landlord") {
+            await client.query("ROLLBACK");
+
+            return res.status(409).json({
+                message: "Only landlord accounts can be rejected through this endpoint.",
+            });
+        }
+
+        if (targetUser.approval_status !== "pending") {
+            await client.query("ROLLBACK");
+
+            return res.status(409).json({
+                message: "This landlord application is not pending review.",
+                approval_status: targetUser.approval_status,
+            });
+        }
+
+        const updateResult = await client.query(
+            `UPDATE users
+             SET approval_status = 'rejected',
+                 approved_by = NULL,
+                 approved_at = NULL,
+                 rejection_reason = $1,
+                 updated_at = NOW()
+             WHERE id = $2
+             RETURNING
+                id,
+                full_name,
+                email,
+                role,
+                is_active,
+                approval_status,
+                approved_by,
+                approved_at,
+                rejection_reason,
+                updated_at`,
+            [reason, targetUserId]
+        );
+
+        const updatedUser = updateResult.rows[0];
+
+        await createAuditLog(
+            {
+                userId: adminId,
+                action: "landlord_application_rejected",
+                entityType: "user",
+                entityId: targetUserId,
+                details: {
+                    target_name: targetUser.full_name,
+                    target_email: targetUser.email,
+                    previous_status: targetUser.approval_status,
+                    new_status: "rejected",
+                    rejection_reason: reason,
+                },
+            },
+            client
+        );
+
+        await client.query("COMMIT");
+
+        return res.status(200).json({
+            message: "Landlord application rejected.",
+            user: updatedUser,
+        });
+    } catch (error) {
+        await client.query("ROLLBACK");
+
+        console.error(
+            "Reject landlord application error:",
+            error.message
+        );
+
+        return res.status(500).json({
+            message: "Unable to reject landlord application.",
+        });
+    } finally {
+        client.release();
     }
 });
 

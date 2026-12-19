@@ -4,7 +4,7 @@ const { z } = require("zod");
 
 const pool = require("../config/db");
 const requireAuth = require("../middleware/requireAuth");
-
+const requireApprovedLandlord = require("../middleware/requireApprovedLandlord");
 const {
     createNotification,
     sendNotificationEmail,
@@ -59,6 +59,7 @@ async function hasPropertyAccess(client, userId, role, propertyId) {
                 ON u.id = pm.manager_user_id
              WHERE pm.property_id = $1
                 AND pm.manager_user_id = $2
+                AND pm.status = 'approved'
                 AND pm.revoked_at IS NULL
                 AND u.is_active = TRUE`,
             [propertyId, userId]
@@ -363,6 +364,7 @@ router.post(
                  INNER JOIN users u
                     ON u.id = pm.manager_user_id
                  WHERE pm.property_id = $1
+                    AND pm.status = 'approved'
                     AND pm.revoked_at IS NULL
                     AND u.is_active = TRUE`,
                 [lease.property_id]
@@ -509,6 +511,7 @@ router.get(
 router.get(
     "/requests",
     requireAuth,
+      requireApprovedLandlord,
     requireManagementRole,
     async (req, res) => {
         const validation = managementQuerySchema.safeParse(req.query);
@@ -594,6 +597,7 @@ router.get(
                                 ON manager.id = pm.manager_user_id
                             WHERE pm.property_id = p.id
                                 AND pm.manager_user_id = $5
+                                AND pm.status = 'approved'
                                 AND pm.revoked_at IS NULL
                                 AND manager.is_active = TRUE
                         )
@@ -640,6 +644,7 @@ router.get(
 router.get(
     "/requests/:id",
     requireAuth,
+      requireApprovedLandlord,
     requireManagementRole,
     async (req, res) => {
         const idValidation = z.string().uuid().safeParse(req.params.id);
@@ -755,6 +760,7 @@ router.get(
 router.patch(
     "/requests/:id/assign",
     requireAuth,
+     requireApprovedLandlord,
     async (req, res) => {
         if (req.session.role !== "landlord") {
             return res.status(403).json({
@@ -858,6 +864,7 @@ router.patch(
                         AND u.role = 'property_manager'
                         AND u.is_active = TRUE
                         AND pm.property_id = $2
+                        AND pm.status = 'approved'
                         AND pm.revoked_at IS NULL
                      FOR UPDATE OF pm`,
                     [
@@ -1026,6 +1033,7 @@ router.patch(
 router.patch(
     "/requests/:id/status",
     requireAuth,
+      requireApprovedLandlord,
     requireManagementRole,
     async (req, res) => {
         const idValidation = z.string().uuid().safeParse(req.params.id);
@@ -1530,6 +1538,7 @@ router.patch(
 router.patch(
     "/requests/:id/final-review",
     requireAuth,
+     requireApprovedLandlord,
     async (req, res) => {
         if (req.session.role !== "landlord") {
             return res.status(403).json({

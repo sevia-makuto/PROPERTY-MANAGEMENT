@@ -1,12 +1,197 @@
 
-const SANDBOX_BASE_URL = "https://sandbox.safaricom.co.ke";
+const ENVIRONMENTS = {
+    sandbox: "https://sandbox.safaricom.co.ke",
+    production: "https://api.safaricom.co.ke",
+};
+
+const SANDBOX_SHORTCODE = "174379";
 
 let cachedAccessToken = null;
 let tokenExpiresAt = 0;
+let cachedEnvironment = null;
+
+/**
+ * Create an error with a stage identifier.
+ */
+function createMpesaError(message, stage, code) {
+    const error = new Error(message);
+    error.mpesaStage = stage;
+
+    if (code) {
+        error.code = code;
+    }
+
+    return error;
+}
+
+/**
+ * Get the selected Daraja environment.
+ * Sandbox is always the default.
+ */
+function getMpesaEnvironment() {
+    const environment = (
+        process.env.MPESA_ENVIRONMENT || "sandbox"
+    ).trim().toLowerCase();
+
+    if (!Object.prototype.hasOwnProperty.call(ENVIRONMENTS, environment)) {
+        throw createMpesaError(
+            "Invalid MPESA_ENVIRONMENT. Use sandbox or production.",
+            "preflight",
+            "MPESA_INVALID_ENVIRONMENT"
+        );
+    }
+
+    return environment;
+}
+
+function getMpesaBaseUrl() {
+    return ENVIRONMENTS[getMpesaEnvironment()];
+}
+
+/**
+ * Validate a public HTTPS callback URL.
+ */
+function validateProductionCallbackUrl(callbackUrl, variableName) {
+    if (!callbackUrl) {
+        throw createMpesaError(
+            `${variableName} is required for production M-Pesa.`,
+            "preflight",
+            "MPESA_CALLBACK_MISSING"
+        );
+    }
+
+    let parsedUrl;
+
+    try {
+        parsedUrl = new URL(callbackUrl);
+    } catch {
+        throw createMpesaError(
+            `${variableName} must be a valid URL.`,
+            "preflight",
+            "MPESA_INVALID_CALLBACK"
+        );
+    }
+
+    if (parsedUrl.protocol !== "https:") {
+        throw createMpesaError(
+            `${variableName} must use HTTPS.`,
+            "preflight",
+            "MPESA_INVALID_CALLBACK"
+        );
+    }
+
+    const hostname = parsedUrl.hostname.toLowerCase();
+
+    if (
+        hostname === "localhost" ||
+        hostname === "127.0.0.1" ||
+        hostname.endsWith(".ngrok-free.dev") ||
+        hostname.endsWith(".ngrok.io")
+    ) {
+        throw createMpesaError(
+            `${variableName} must use a stable public production domain, not localhost or ngrok.`,
+            "preflight",
+            "MPESA_INVALID_CALLBACK"
+        );
+    }
+
+    return parsedUrl;
+}
+
+/**
+ * Prevent accidental live payments.
+ * This check runs before any STK Push network request.
+ */
+function assertProductionPaymentsAllowed(callbackUrl) {
+    if (getMpesaEnvironment() !== "production") {
+        return;
+    }
+
+    if (
+        (process.env.MPESA_LIVE_PAYMENTS_ENABLED || "")
+            .trim()
+            .toLowerCase() !== "true"
+    ) {
+        throw createMpesaError(
+            "Live M-Pesa payments are disabled. Production STK Push requires MPESA_LIVE_PAYMENTS_ENABLED=true.",
+            "preflight",
+            "MPESA_LIVE_PAYMENTS_DISABLED"
+        );
+    }
+
+    const shortcode = (process.env.MPESA_SHORTCODE || "").trim();
+
+    if (!shortcode || !/^\d+$/.test(shortcode)) {
+        throw createMpesaError(
+            "A valid production M-Pesa shortcode is required.",
+            "preflight",
+            "MPESA_INVALID_SHORTCODE"
+        );
+    }
+
+    if (shortcode === SANDBOX_SHORTCODE) {
+        throw createMpesaError(
+            "The sandbox shortcode 174379 cannot be used for production payments.",
+            "preflight",
+            "MPESA_SANDBOX_SHORTCODE_IN_PRODUCTION"
+        );
+    }
+
+    if (!(process.env.MPESA_CONSUMER_KEY || "").trim()) {
+        throw createMpesaError(
+            "Production M-Pesa Consumer Key is missing.",
+            "preflight",
+            "MPESA_CONSUMER_KEY_MISSING"
+        );
+    }
+
+    if (!(process.env.MPESA_CONSUMER_SECRET || "").trim()) {
+        throw createMpesaError(
+            "Production M-Pesa Consumer Secret is missing.",
+            "preflight",
+            "MPESA_CONSUMER_SECRET_MISSING"
+        );
+    }
+
+    if (!(process.env.MPESA_PASSKEY || "").trim()) {
+        throw createMpesaError(
+            "Production M-Pesa Passkey is missing.",
+            "preflight",
+            "MPESA_PASSKEY_MISSING"
+        );
+    }
+
+    validateProductionCallbackUrl(
+        process.env.MPESA_CALLBACK_URL,
+        "MPESA_CALLBACK_URL"
+    );
+
+    validateProductionCallbackUrl(
+        process.env.MPESA_SUBSCRIPTION_CALLBACK_URL,
+        "MPESA_SUBSCRIPTION_CALLBACK_URL"
+    );
+
+    const selectedCallback = validateProductionCallbackUrl(
+        callbackUrl,
+        "Selected M-Pesa callback URL"
+    );
+
+    const allowedCallbacks = [
+        process.env.MPESA_CALLBACK_URL,
+        process.env.MPESA_SUBSCRIPTION_CALLBACK_URL,
+    ].map(value => new URL(value).href);
+
+    if (!allowedCallbacks.includes(selectedCallback.href)) {
+        throw createMpesaError(
+            "The selected production callback URL is not one of the configured M-Pesa callback URLs.",
+            "preflight",
+            "MPESA_UNAPPROVED_CALLBACK"
+        );
+    }
+}
 
 /**
  * Generate Safaricom timestamp using Kenya local time.
- * Format: YYYYMMDDHHmmss
  */
 function generateMpesaTimestamp() {
     const parts = new Intl.DateTimeFormat("en-GB", {
@@ -41,7 +226,11 @@ function generateMpesaTimestamp() {
  */
 function normalizePhoneNumber(phoneNumber) {
     if (typeof phoneNumber !== "string") {
-        throw new Error("Phone number must be a string.");
+        throw createMpesaError(
+            "Phone number must be a string.",
+            "preflight",
+            "MPESA_INVALID_PHONE"
+        );
     }
 
     let phone = phoneNumber.trim().replace(/[\s-]/g, "");
@@ -55,8 +244,10 @@ function normalizePhoneNumber(phoneNumber) {
     }
 
     if (!/^254[17]\d{8}$/.test(phone)) {
-        throw new Error(
-            "Invalid Kenyan phone number. Use 07XXXXXXXX, 01XXXXXXXX, or 254XXXXXXXXX."
+        throw createMpesaError(
+            "Invalid Kenyan phone number. Use 07XXXXXXXX, 01XXXXXXXX, or 254XXXXXXXXX.",
+            "preflight",
+            "MPESA_INVALID_PHONE"
         );
     }
 
@@ -67,20 +258,32 @@ function normalizePhoneNumber(phoneNumber) {
  * Obtain and cache a Daraja access token.
  */
 async function getAccessToken() {
-    if (process.env.MPESA_ENVIRONMENT !== "sandbox") {
-        throw new Error("M-Pesa integration is restricted to sandbox.");
+    let environment;
+    let baseUrl;
+
+    try {
+        environment = getMpesaEnvironment();
+        baseUrl = getMpesaBaseUrl();
+    } catch (error) {
+        throw error;
     }
 
     const consumerKey = process.env.MPESA_CONSUMER_KEY;
     const consumerSecret = process.env.MPESA_CONSUMER_SECRET;
 
     if (!consumerKey || !consumerSecret) {
-        throw new Error(
-            "M-Pesa Consumer Key or Consumer Secret is missing."
+        throw createMpesaError(
+            "M-Pesa Consumer Key or Consumer Secret is missing.",
+            "authentication",
+            "MPESA_CREDENTIALS_MISSING"
         );
     }
 
-    if (cachedAccessToken && Date.now() < tokenExpiresAt) {
+    if (
+        cachedAccessToken &&
+        Date.now() < tokenExpiresAt &&
+        cachedEnvironment === environment
+    ) {
         return cachedAccessToken;
     }
 
@@ -89,7 +292,7 @@ async function getAccessToken() {
         .toString("base64");
 
     const url =
-        `${SANDBOX_BASE_URL}/oauth/v1/generate` +
+        `${baseUrl}/oauth/v1/generate` +
         "?grant_type=client_credentials";
 
     let response;
@@ -104,8 +307,10 @@ async function getAccessToken() {
             signal: AbortSignal.timeout(15000),
         });
     } catch (error) {
-        throw new Error(
-            `Unable to connect to Daraja authentication: ${error.message}`
+        throw createMpesaError(
+            `Unable to connect to Daraja authentication: ${error.message}`,
+            "authentication",
+            "MPESA_AUTH_NETWORK_ERROR"
         );
     }
 
@@ -114,26 +319,33 @@ async function getAccessToken() {
     try {
         data = await response.json();
     } catch {
-        throw new Error(
-            "Daraja returned an invalid authentication response."
+        throw createMpesaError(
+            "Daraja returned an invalid authentication response.",
+            "authentication",
+            "MPESA_AUTH_INVALID_RESPONSE"
         );
     }
 
     if (!response.ok) {
-        throw new Error(
+        throw createMpesaError(
             `Daraja OAuth authentication failed (${response.status}). ` +
             `Error code: ${data.errorCode || "UNKNOWN"}. ` +
-            `Message: ${data.errorMessage || "No error message supplied."}`
+            `Message: ${data.errorMessage || "No error message supplied."}`,
+            "authentication",
+            "MPESA_AUTH_FAILED"
         );
     }
 
     if (!data.access_token) {
-        throw new Error(
-            "Daraja authentication response did not contain an access token."
+        throw createMpesaError(
+            "Daraja authentication response did not contain an access token.",
+            "authentication",
+            "MPESA_AUTH_TOKEN_MISSING"
         );
     }
 
     cachedAccessToken = data.access_token;
+    cachedEnvironment = environment;
 
     const expiresIn = Number(data.expires_in) || 3599;
 
@@ -160,27 +372,52 @@ async function initiateStkPush({
     amount,
     accountReference,
     transactionDesc = "Manageasy Rent",
+    callbackUrl = process.env.MPESA_CALLBACK_URL,
 }) {
+    // All local validation happens before the STK request.
     if (!Number.isSafeInteger(amount) || amount <= 0) {
-        throw new Error(
-            "Amount must be a positive whole number in Kenyan shillings."
+        throw createMpesaError(
+            "Amount must be a positive whole number in Kenyan shillings.",
+            "preflight",
+            "MPESA_INVALID_AMOUNT"
         );
+    }
+
+    assertProductionPaymentsAllowed(callbackUrl);
+
+    let baseUrl;
+
+    try {
+        baseUrl = getMpesaBaseUrl();
+    } catch (error) {
+        throw error;
     }
 
     const shortcode = process.env.MPESA_SHORTCODE;
     const passkey = process.env.MPESA_PASSKEY;
-    const callbackUrl = process.env.MPESA_CALLBACK_URL;
 
     if (!shortcode || !passkey) {
-        throw new Error("M-Pesa shortcode or passkey is missing.");
+        throw createMpesaError(
+            "M-Pesa shortcode or passkey is missing.",
+            "preflight",
+            "MPESA_CREDENTIALS_MISSING"
+        );
     }
 
     if (!/^\d+$/.test(shortcode)) {
-        throw new Error("M-Pesa shortcode must contain digits only.");
+        throw createMpesaError(
+            "M-Pesa shortcode must contain digits only.",
+            "preflight",
+            "MPESA_INVALID_SHORTCODE"
+        );
     }
 
     if (!callbackUrl) {
-        throw new Error("MPESA_CALLBACK_URL is missing.");
+        throw createMpesaError(
+            "M-Pesa callback URL is missing.",
+            "preflight",
+            "MPESA_CALLBACK_MISSING"
+        );
     }
 
     let parsedCallbackUrl;
@@ -188,19 +425,29 @@ async function initiateStkPush({
     try {
         parsedCallbackUrl = new URL(callbackUrl);
     } catch {
-        throw new Error("MPESA_CALLBACK_URL is not a valid URL.");
+        throw createMpesaError(
+            "M-Pesa callback URL is not a valid URL.",
+            "preflight",
+            "MPESA_INVALID_CALLBACK"
+        );
     }
 
     if (parsedCallbackUrl.protocol !== "https:") {
-        throw new Error("The M-Pesa callback URL must use public HTTPS.");
+        throw createMpesaError(
+            "The M-Pesa callback URL must use public HTTPS.",
+            "preflight",
+            "MPESA_INVALID_CALLBACK"
+        );
     }
 
     if (
         typeof accountReference !== "string" ||
         !/^[A-Za-z0-9_-]{1,12}$/.test(accountReference)
     ) {
-        throw new Error(
-            "Account reference must contain 1–12 valid characters."
+        throw createMpesaError(
+            "Account reference must contain 1–12 valid characters.",
+            "preflight",
+            "MPESA_INVALID_ACCOUNT_REFERENCE"
         );
     }
 
@@ -209,8 +456,10 @@ async function initiateStkPush({
         transactionDesc.length < 1 ||
         transactionDesc.length > 13
     ) {
-        throw new Error(
-            "Transaction description must contain 1–13 characters."
+        throw createMpesaError(
+            "Transaction description must contain 1–13 characters.",
+            "preflight",
+            "MPESA_INVALID_TRANSACTION_DESCRIPTION"
         );
     }
 
@@ -223,6 +472,7 @@ async function initiateStkPush({
         timestamp
     );
 
+    // Authentication happens before the STK request.
     const accessToken = await getAccessToken();
 
     const requestBody = {
@@ -241,9 +491,10 @@ async function initiateStkPush({
 
     let response;
 
+    // From this point onward, the request may reach Safaricom.
     try {
         response = await fetch(
-            `${SANDBOX_BASE_URL}/mpesa/stkpush/v1/processrequest`,
+            `${baseUrl}/mpesa/stkpush/v1/processrequest`,
             {
                 method: "POST",
                 headers: {
@@ -256,9 +507,15 @@ async function initiateStkPush({
             }
         );
     } catch (error) {
-        throw new Error(
-            `Unable to send STK Push request to Daraja: ${error.message}`
+        const requestError = createMpesaError(
+            `Unable to confirm the STK Push request: ${error.message}`,
+            "stk_request",
+            "MPESA_STK_OUTCOME_UNCERTAIN"
         );
+
+        requestError.outcomeUncertain = true;
+
+        throw requestError;
     }
 
     let data;
@@ -266,18 +523,55 @@ async function initiateStkPush({
     try {
         data = await response.json();
     } catch {
-        throw new Error("Daraja returned an invalid STK Push response.");
+        const responseError = createMpesaError(
+            `Daraja returned an invalid STK Push response. HTTP status: ${response.status}.`,
+            "stk_response",
+            "MPESA_STK_INVALID_RESPONSE"
+        );
+
+        responseError.httpStatus = response.status;
+        responseError.outcomeUncertain = true;
+
+        throw responseError;
     }
 
     if (!response.ok || data.ResponseCode !== "0") {
-        const error = new Error(
+        const error = createMpesaError(
             data.errorMessage ||
             data.ResponseDescription ||
-            `Daraja rejected the STK Push request (${response.status}).`
+            `Daraja returned an unsuccessful STK response (${response.status}).`,
+            "stk_response",
+            "MPESA_STK_RESPONSE_ERROR"
         );
 
         error.darajaResponse = data;
         error.httpStatus = response.status;
+
+        // A valid non-zero ResponseCode is a clear rejection.
+        // Otherwise the result remains uncertain.
+        const validResponseCode =
+            typeof data.ResponseCode === "string" &&
+            /^\d+$/.test(data.ResponseCode);
+
+        error.outcomeUncertain =
+            !validResponseCode || data.ResponseCode === "0";
+
+        throw error;
+    }
+
+    if (
+        !data.CheckoutRequestID ||
+        !data.MerchantRequestID
+    ) {
+        const error = createMpesaError(
+            "Daraja accepted the STK request but did not return all checkout identifiers.",
+            "stk_response",
+            "MPESA_STK_IDENTIFIERS_MISSING"
+        );
+
+        error.darajaResponse = data;
+        error.httpStatus = response.status;
+        error.outcomeUncertain = true;
 
         throw error;
     }
@@ -299,18 +593,31 @@ async function queryStkPush(checkoutRequestId) {
         typeof checkoutRequestId !== "string" ||
         !checkoutRequestId.trim()
     ) {
-        throw new Error("A valid CheckoutRequestID is required.");
+        throw createMpesaError(
+            "A valid CheckoutRequestID is required.",
+            "preflight",
+            "MPESA_INVALID_CHECKOUT_ID"
+        );
     }
 
+    const baseUrl = getMpesaBaseUrl();
     const shortcode = process.env.MPESA_SHORTCODE;
     const passkey = process.env.MPESA_PASSKEY;
 
     if (!shortcode || !passkey) {
-        throw new Error("M-Pesa shortcode or passkey is missing.");
+        throw createMpesaError(
+            "M-Pesa shortcode or passkey is missing.",
+            "preflight",
+            "MPESA_CREDENTIALS_MISSING"
+        );
     }
 
     if (!/^\d+$/.test(shortcode)) {
-        throw new Error("M-Pesa shortcode must contain digits only.");
+        throw createMpesaError(
+            "M-Pesa shortcode must contain digits only.",
+            "preflight",
+            "MPESA_INVALID_SHORTCODE"
+        );
     }
 
     const timestamp = generateMpesaTimestamp();
@@ -334,7 +641,7 @@ async function queryStkPush(checkoutRequestId) {
 
     try {
         response = await fetch(
-            `${SANDBOX_BASE_URL}/mpesa/stkpushquery/v1/query`,
+            `${baseUrl}/mpesa/stkpushquery/v1/query`,
             {
                 method: "POST",
                 headers: {
@@ -347,8 +654,10 @@ async function queryStkPush(checkoutRequestId) {
             }
         );
     } catch (error) {
-        throw new Error(
-            `Unable to query Daraja STK transaction: ${error.message}`
+        throw createMpesaError(
+            `Unable to query Daraja STK transaction: ${error.message}`,
+            "query",
+            "MPESA_QUERY_NETWORK_ERROR"
         );
     }
 
@@ -357,17 +666,25 @@ async function queryStkPush(checkoutRequestId) {
     try {
         data = await response.json();
     } catch {
-        throw new Error(
-            `Daraja STK Query returned an invalid response. HTTP status: ${response.status}.`
+        throw createMpesaError(
+            `Daraja STK Query returned an invalid response. HTTP status: ${response.status}.`,
+            "query",
+            "MPESA_QUERY_INVALID_RESPONSE"
         );
     }
 
-    if (!response.ok) {
-        const error = new Error(
-            `Daraja STK Query failed (${response.status}). ` +
-            `Error code: ${data.errorCode || "UNKNOWN"}. ` +
+    if (
+        !response.ok ||
+        typeof data.ResponseCode !== "string" ||
+        !/^\d+$/.test(data.ResponseCode)
+    ) {
+        const error = createMpesaError(
+            `Daraja STK Query failed or returned an invalid response (${response.status}). ` +
+            `Error code: ${data.errorCode || data.ResponseCode || "UNKNOWN"}. ` +
             `Request ID: ${data.requestId || "UNKNOWN"}. ` +
-            `Message: ${data.errorMessage || data.ResponseDescription || "No error message supplied."}`
+            `Message: ${data.errorMessage || data.ResponseDescription || "No valid response code supplied."}`,
+            "query",
+            "MPESA_QUERY_FAILED"
         );
 
         error.darajaResponse = data;
@@ -388,6 +705,7 @@ async function queryStkPush(checkoutRequestId) {
 
 module.exports = {
     getAccessToken,
+    getMpesaBaseUrl,
     normalizePhoneNumber,
     initiateStkPush,
     queryStkPush,

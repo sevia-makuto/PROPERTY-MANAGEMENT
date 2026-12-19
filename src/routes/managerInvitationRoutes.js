@@ -65,7 +65,8 @@ router.post("/accept", async (req, res) => {
                 invited_email,
                 invited_by,
                 status,
-                expires_at
+                expires_at,
+                otp_verified_at
              FROM manager_invitations
              WHERE token_hash = $1
              FOR UPDATE`,
@@ -107,7 +108,16 @@ router.post("/accept", async (req, res) => {
             });
         }
 
-        // 6. Check that the property is still active
+        // 6. Require successful invitation OTP verification
+        if (!invitation.otp_verified_at) {
+            await client.query("ROLLBACK");
+
+            return res.status(403).json({
+                message: "Please verify your invitation OTP before accepting this invitation."
+            });
+        }
+
+        // 7. Check that the property is still active
         const propertyResult = await client.query(
             `SELECT id, is_active
              FROM properties
@@ -127,7 +137,7 @@ router.post("/accept", async (req, res) => {
             });
         }
 
-        // 7. Find an existing account using the invited email
+        // 8. Find an existing account using the invited email
         const userResult = await client.query(
             `SELECT id, full_name, email, role, is_active
              FROM users
@@ -137,7 +147,7 @@ router.post("/accept", async (req, res) => {
 
         const existingUser = userResult.rows[0];
 
-        // 8. Reject accounts with a different role
+        // 9. Reject accounts with a different role
         if (existingUser && existingUser.role !== "property_manager") {
             await client.query("ROLLBACK");
 
@@ -146,7 +156,7 @@ router.post("/accept", async (req, res) => {
             });
         }
 
-        // 9. Reject inactive manager accounts
+        // 10. Reject inactive manager accounts
         if (existingUser && !existingUser.is_active) {
             await client.query("ROLLBACK");
 
@@ -155,7 +165,7 @@ router.post("/accept", async (req, res) => {
             });
         }
 
-        // 10. Require authentication for existing manager accounts
+        // 11. Require authentication for existing manager accounts
         if (existingUser) {
             if (!req.session || !req.session.userId) {
                 await client.query("ROLLBACK");
@@ -177,7 +187,7 @@ router.post("/accept", async (req, res) => {
             }
         }
 
-        // 11. Require account details for new managers
+        // 12. Require account details for new managers
         if (!existingUser && (!full_name || !password)) {
             await client.query("ROLLBACK");
 
@@ -186,7 +196,7 @@ router.post("/accept", async (req, res) => {
             });
         }
 
-        // 12. Create a new manager account when necessary
+        // 13. Create a new manager account when necessary
         let managerUser = existingUser;
 
         if (!existingUser) {
@@ -211,12 +221,13 @@ router.post("/accept", async (req, res) => {
             managerUser = newUserResult.rows[0];
         }
 
-        // 13. Check for an existing property assignment
+        // 14. Check for an existing non-revoked assignment
         const assignmentResult = await client.query(
-            `SELECT id
+            `SELECT id, status
              FROM property_managers
              WHERE manager_user_id = $1
              AND property_id = $2
+             
              AND revoked_at IS NULL`,
             [managerUser.id, invitation.property_id]
         );
@@ -225,19 +236,27 @@ router.post("/accept", async (req, res) => {
             await client.query("ROLLBACK");
 
             return res.status(409).json({
-                message: "This manager is already assigned to this property."
+                message: "This manager already has an active or pending assignment for this property."
             });
         }
 
-        // 14. Create the property-manager assignment
+        // 15. Create a pending property-manager assignment
+        // The manager cannot access this property until the landlord approves.
         const assignmentInsert = await client.query(
             `INSERT INTO property_managers (
                 manager_user_id,
                 property_id,
-                assigned_by
+                assigned_by,
+                status
             )
-            VALUES ($1, $2, $3)
-            RETURNING id, manager_user_id, property_id, assigned_by, assigned_at`,
+            VALUES ($1, $2, $3, 'pending')
+            RETURNING
+                id,
+                manager_user_id,
+                property_id,
+                assigned_by,
+                assigned_at,
+                status`,
             [
                 managerUser.id,
                 invitation.property_id,
@@ -247,7 +266,7 @@ router.post("/accept", async (req, res) => {
 
         const assignment = assignmentInsert.rows[0];
 
-        // 15. Mark invitation as accepted
+        // 16. Mark invitation as accepted
         await client.query(
             `UPDATE manager_invitations
              SET status = 'accepted',
@@ -256,18 +275,22 @@ router.post("/accept", async (req, res) => {
             [invitation.id]
         );
 
-        // 16. Commit the transaction
+        // 17. Commit the transaction
         await client.query("COMMIT");
 
         return res.status(200).json({
-            message: "Manager invitation accepted successfully",
+            message: "Manager invitation accepted. Your property assignment is awaiting landlord approval.",
             manager: {
                 id: managerUser.id,
                 full_name: managerUser.full_name,
                 email: managerUser.email,
                 role: managerUser.role
             },
-            assignment
+            assignment: {
+                ...assignment,
+                status: "pending",
+                approval_message: "Awaiting landlord approval"
+            }
         });
 
     } catch (error) {

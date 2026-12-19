@@ -1,3 +1,4 @@
+
 const express = require("express");
 const { z } = require("zod");
 const crypto = require("crypto");
@@ -43,6 +44,8 @@ const createPropertySchema = z.object({
         .uuid()
         .optional(),
 });
+
+
 router.post(
     "/",
     requireAuth,
@@ -79,13 +82,16 @@ router.post(
 
             let ownerProfileId;
 
-            // Case 1: Landlord creates their own property
+            // CASE 1: Landlord creates their own property.
             if (req.session.role === "landlord") {
 
+                // Lock the landlord profile to coordinate
+                // subscription-controlled operations.
                 const landlordResult = await client.query(
                     `SELECT id
                      FROM landlord_profiles
-                     WHERE user_id = $1`,
+                     WHERE user_id = $1
+                     FOR UPDATE`,
                     [req.session.userId]
                 );
 
@@ -98,9 +104,78 @@ router.post(
                 }
 
                 ownerProfileId = landlordResult.rows[0].id;
+
+                // Retrieve and lock the landlord's subscription.
+                const subscriptionResult = await client.query(
+                    `SELECT
+                        s.id,
+                        s.status,
+                        s.is_grandfathered,
+                        s.grace_ends_at,
+                        sp.name AS plan_name,
+                        sp.included_units,
+                        sp.is_custom
+                     FROM subscriptions s
+                     LEFT JOIN subscription_plans sp
+                        ON sp.id = s.plan_id
+                     WHERE s.landlord_id = $1
+                     FOR UPDATE OF s`,
+                    [ownerProfileId]
+                );
+
+                const subscription = subscriptionResult.rows[0];
+
+                // No subscription assigned.
+                if (!subscription) {
+                    await client.query("ROLLBACK");
+
+                    return res.status(403).json({
+                        code: "SUBSCRIPTION_REQUIRED",
+                        message:
+                            "An active subscription is required to create properties. Please subscribe to continue.",
+                    });
+                }
+
+                // Grandfathered landlords retain their existing access.
+                if (subscription.is_grandfathered) {
+
+                    if (subscription.status !== "active") {
+                        await client.query("ROLLBACK");
+
+                        return res.status(403).json({
+                            code: "SUBSCRIPTION_INACTIVE",
+                            message:
+                                "Your grandfathered subscription is not active. Please contact the administrator.",
+                        });
+                    }
+
+                } else {
+
+                    // Active subscriptions are allowed.
+                    const isActive =
+                        subscription.status === "active";
+
+                    // Past-due subscriptions are allowed only
+                    // while their grace period is still valid.
+                    const isWithinGracePeriod =
+                        subscription.status === "past_due" &&
+                        subscription.grace_ends_at &&
+                        new Date(subscription.grace_ends_at) > new Date();
+
+                    if (!isActive && !isWithinGracePeriod) {
+                        await client.query("ROLLBACK");
+
+                        return res.status(403).json({
+                            code: "SUBSCRIPTION_INACTIVE",
+                            message:
+                                "Your subscription is not active. Please activate or renew your subscription to create properties.",
+                        });
+                    }
+                }
             }
 
-            // Case 2: Platform administrator creates property
+            // CASE 2: Platform administrator creates a property.
+            // Preserve the existing administrator workflow.
             else if (req.session.role === "platform_admin") {
 
                 if (!landlord_id) {
@@ -129,6 +204,7 @@ router.post(
                 ownerProfileId = landlordResult.rows[0].id;
             }
 
+            // Create the property.
             const propertyResult = await client.query(
                 `INSERT INTO properties (
                     landlord_id,
@@ -149,35 +225,33 @@ router.post(
                     town || null,
                 ]
             );
+
             const property = propertyResult.rows[0];
 
-// Record the property creation in the audit log.
-// This uses the same transaction as property creation.
-await createAuditLog(
-    {
-        userId: req.session.userId,
-        action: "PROPERTY_CREATED",
-        entityType: "property",
-        entityId: property.id,
-        details: {
-            propertyName: property.property_name,
-            address: property.address,
-            county: property.county,
-            town: property.town,
-            createdByRole: req.session.role,
-            landlordProfileId: ownerProfileId,
-        },
-    },
-    client
-);
-
-
+            // Record property creation in the audit log.
+            await createAuditLog(
+                {
+                    userId: req.session.userId,
+                    action: "PROPERTY_CREATED",
+                    entityType: "property",
+                    entityId: property.id,
+                    details: {
+                        propertyName: property.property_name,
+                        address: property.address,
+                        county: property.county,
+                        town: property.town,
+                        createdByRole: req.session.role,
+                        landlordProfileId: ownerProfileId,
+                    },
+                },
+                client
+            );
 
             await client.query("COMMIT");
 
             return res.status(201).json({
                 message: "Property created successfully",
-                property: propertyResult.rows[0],
+                property,
             });
 
         } catch (error) {
@@ -186,11 +260,17 @@ await createAuditLog(
                 try {
                     await client.query("ROLLBACK");
                 } catch (rollbackError) {
-                    console.error("Rollback error:", rollbackError.message);
+                    console.error(
+                        "Rollback error:",
+                        rollbackError.message
+                    );
                 }
             }
 
-            console.error("Property creation error:", error.message);
+            console.error(
+                "Property creation error:",
+                error.message
+            );
 
             return res.status(500).json({
                 message: "Failed to create property",
@@ -202,8 +282,8 @@ await createAuditLog(
             }
         }
     }
-    
 );
+
 
 router.get(
     "/",
@@ -294,6 +374,7 @@ router.get(
                     JOIN users u
                         ON lp.user_id = u.id
                     WHERE pm.manager_user_id = $1
+                    AND pm.status = 'approved'
                     AND pm.revoked_at IS NULL
                 `;
 
@@ -361,7 +442,6 @@ router.get(
         }
     }
 );
-
 
 router.get(
     "/:id",
@@ -446,6 +526,7 @@ router.get(
                         ON lp.user_id = u.id
                      WHERE p.id = $1
                      AND pm.manager_user_id = $2
+                     AND pm.status = 'approved'
                      AND pm.revoked_at IS NULL`,
                     [propertyId, req.session.userId]
                 );
@@ -725,7 +806,6 @@ router.patch(
     }
 );
 
-
 router.patch(
     "/:id/archive",
     requireAuth,
@@ -889,7 +969,6 @@ router.patch(
     }
 );
 
-
 router.patch(
     "/:id/restore",
     requireAuth,
@@ -1016,7 +1095,6 @@ router.patch(
     }
 );
 
-
 const managerInvitationSchema = z.object({
     email: z.string()
         .trim()
@@ -1028,7 +1106,7 @@ const managerInvitationSchema = z.object({
 router.post(
     "/:id/managers/invite",
     requireAuth,
-    requireRole("landlord", "platform_admin"),
+    requireRole("landlord"),
     async (req, res) => {
         const idValidation = z.uuid().safeParse(req.params.id);
 
@@ -1057,35 +1135,32 @@ router.post(
         try {
             await client.query("BEGIN");
 
-            let landlordId = null;
+            // 1. Resolve the landlord profile.
+            const landlordResult = await client.query(
+                `SELECT id
+                 FROM landlord_profiles
+                 WHERE user_id = $1`,
+                [req.session.userId]
+            );
 
-            // 1. Resolve landlord profile.
-            if (req.session.role === "landlord") {
-                const landlordResult = await client.query(
-                    `SELECT id
-                     FROM landlord_profiles
-                     WHERE user_id = $1`,
-                    [req.session.userId]
-                );
+            if (landlordResult.rows.length === 0) {
+                await client.query("ROLLBACK");
 
-                if (landlordResult.rows.length === 0) {
-                    await client.query("ROLLBACK");
-
-                    return res.status(403).json({
-                        message: "Landlord profile not found",
-                    });
-                }
-
-                landlordId = landlordResult.rows[0].id;
+                return res.status(403).json({
+                    message: "Landlord profile not found",
+                });
             }
 
+            const landlordId = landlordResult.rows[0].id;
+
             // 2. Verify property ownership and lock the property.
+            // Only the landlord who owns the property can invite a manager.
             const propertyResult = await client.query(
                 `SELECT id, property_name
                  FROM properties
                  WHERE id = $1
+                 AND landlord_id = $2
                  AND is_active = TRUE
-                 AND ($2::uuid IS NULL OR landlord_id = $2)
                  FOR UPDATE`,
                 [propertyId, landlordId]
             );
@@ -1286,13 +1361,10 @@ router.post(
     }
 );
 
-
-
-
 router.delete(
     "/:id/managers/:managerId",
     requireAuth,
-    requireRole("landlord", "platform_admin"),
+    requireRole("landlord"),
     async (req, res) => {
         const { id: propertyId, managerId } = req.params;
 
@@ -1312,44 +1384,32 @@ router.delete(
 
             await client.query("BEGIN");
 
-            let propertyResult;
+            // Only the landlord who owns the property can revoke its manager.
+            const landlordResult = await client.query(
+                `SELECT id
+                 FROM landlord_profiles
+                 WHERE user_id = $1`,
+                [req.session.userId]
+            );
 
-            if (req.session.role === "landlord") {
-                const landlordResult = await client.query(
-                    `SELECT id
-                     FROM landlord_profiles
-                     WHERE user_id = $1`,
-                    [req.session.userId]
-                );
+            if (landlordResult.rows.length === 0) {
+                await client.query("ROLLBACK");
 
-                if (landlordResult.rows.length === 0) {
-                    await client.query("ROLLBACK");
-
-                    return res.status(403).json({
-                        message: "Landlord profile not found",
-                    });
-                }
-
-                const landlordId = landlordResult.rows[0].id;
-
-                propertyResult = await client.query(
-                    `SELECT id, property_name
-                     FROM properties
-                     WHERE id = $1
-                     AND landlord_id = $2
-                     FOR UPDATE`,
-                    [propertyId, landlordId]
-                );
-
-            } else {
-                propertyResult = await client.query(
-                    `SELECT id, property_name
-                     FROM properties
-                     WHERE id = $1
-                     FOR UPDATE`,
-                    [propertyId]
-                );
+                return res.status(403).json({
+                    message: "Landlord profile not found",
+                });
             }
+
+            const landlordId = landlordResult.rows[0].id;
+
+            const propertyResult = await client.query(
+                `SELECT id, property_name
+                 FROM properties
+                 WHERE id = $1
+                 AND landlord_id = $2
+                 FOR UPDATE`,
+                [propertyId, landlordId]
+            );
 
             if (propertyResult.rows.length === 0) {
                 await client.query("ROLLBACK");
@@ -1365,7 +1425,8 @@ router.delete(
             const managerResult = await client.query(
                 `SELECT id, full_name, email
                  FROM users
-                 WHERE id = $1`,
+                 WHERE id = $1
+                 AND role = 'property_manager'`,
                 [managerId]
             );
 
@@ -1468,16 +1529,15 @@ router.delete(
 );
 
 
-
 router.post(
     "/:id/managers/:managerId/assign",
     requireAuth,
-    requireRole("landlord", "platform_admin"),
+    requireRole("landlord"),
     async (req, res) => {
 
         const { id: propertyId, managerId } = req.params;
 
-        // 1. Validate UUIDs
+        // 1. Validate UUIDs.
         const propertyValidation = z.uuid().safeParse(propertyId);
         const managerValidation = z.uuid().safeParse(managerId);
 
@@ -1494,49 +1554,34 @@ router.post(
 
             await client.query("BEGIN");
 
-            // 2. Verify property ownership and lock the property
-            let propertyResult;
+            // 2. Verify landlord profile.
+            const landlordResult = await client.query(
+                `SELECT id
+                 FROM landlord_profiles
+                 WHERE user_id = $1`,
+                [req.session.userId]
+            );
 
-            if (req.session.role === "landlord") {
+            if (landlordResult.rows.length === 0) {
+                await client.query("ROLLBACK");
 
-                const landlordResult = await client.query(
-                    `SELECT id
-                     FROM landlord_profiles
-                     WHERE user_id = $1`,
-                    [req.session.userId]
-                );
-
-                if (landlordResult.rows.length === 0) {
-                    await client.query("ROLLBACK");
-
-                    return res.status(403).json({
-                        message: "Landlord profile not found",
-                    });
-                }
-
-                const landlordId = landlordResult.rows[0].id;
-
-                propertyResult = await client.query(
-                    `SELECT id, is_active
-                     FROM properties
-                     WHERE id = $1
-                     AND landlord_id = $2
-                     FOR UPDATE`,
-                    [propertyId, landlordId]
-                );
-
-            } else {
-
-                propertyResult = await client.query(
-                    `SELECT id, is_active
-                     FROM properties
-                     WHERE id = $1
-                     FOR UPDATE`,
-                    [propertyId]
-                );
+                return res.status(403).json({
+                    message: "Landlord profile not found",
+                });
             }
 
-            // 3. Check whether the property exists
+            const landlordId = landlordResult.rows[0].id;
+
+            // 3. Verify property ownership and lock the property.
+            const propertyResult = await client.query(
+                `SELECT id, is_active, property_name
+                 FROM properties
+                 WHERE id = $1
+                 AND landlord_id = $2
+                 FOR UPDATE`,
+                [propertyId, landlordId]
+            );
+
             if (propertyResult.rows.length === 0) {
                 await client.query("ROLLBACK");
 
@@ -1545,8 +1590,10 @@ router.post(
                 });
             }
 
-            // 4. Check whether the property is active
-            if (!propertyResult.rows[0].is_active) {
+            const property = propertyResult.rows[0];
+
+            // 4. Ensure the property is active.
+            if (!property.is_active) {
                 await client.query("ROLLBACK");
 
                 return res.status(409).json({
@@ -1554,7 +1601,7 @@ router.post(
                 });
             }
 
-            // 5. Find and lock the manager account
+            // 5. Find and lock the manager account.
             const managerResult = await client.query(
                 `SELECT id, full_name, email, role, is_active
                  FROM users
@@ -1573,7 +1620,7 @@ router.post(
 
             const manager = managerResult.rows[0];
 
-            // 6. Verify manager role
+            // 6. Verify manager role.
             if (manager.role !== "property_manager") {
                 await client.query("ROLLBACK");
 
@@ -1582,7 +1629,7 @@ router.post(
                 });
             }
 
-            // 7. Verify manager account is active
+            // 7. Verify manager account is active.
             if (!manager.is_active) {
                 await client.query("ROLLBACK");
 
@@ -1591,69 +1638,74 @@ router.post(
                 });
             }
 
-            // 8. Create the assignment
-           const assignmentResult = await client.query(
-    `INSERT INTO property_managers (
-        manager_user_id,
-        property_id,
-        assigned_by
-     )
-     VALUES ($1, $2, $3)
-     ON CONFLICT (manager_user_id, property_id)
-     WHERE revoked_at IS NULL
-     DO NOTHING
-     RETURNING
-        id,
-        manager_user_id,
-        property_id,
-        assigned_by,
-        assigned_at,
-        revoked_at,
-        revoked_by`,
-    [
-        managerId,
-        propertyId,
-        req.session.userId,
-    ]
-);
+            // 8. Create a PENDING assignment.
+            // The manager receives no property access until approval.
+            const assignmentResult = await client.query(
+                `INSERT INTO property_managers (
+                    manager_user_id,
+                    property_id,
+                    assigned_by,
+                    status
+                 )
+                 VALUES ($1, $2, $3, 'pending')
+                 ON CONFLICT (manager_user_id, property_id)
+                 WHERE revoked_at IS NULL
+                 DO NOTHING
+                 RETURNING
+                    id,
+                    manager_user_id,
+                    property_id,
+                    assigned_by,
+                    assigned_at,
+                    status,
+                    approved_by,
+                    approved_at,
+                    rejection_reason,
+                    revoked_at,
+                    revoked_by`,
+                [
+                    managerId,
+                    propertyId,
+                    req.session.userId,
+                ]
+            );
 
-            // 9. Check for an existing assignment
+            // 9. Check for an existing non-revoked assignment.
             if (assignmentResult.rows.length === 0) {
                 await client.query("ROLLBACK");
 
                 return res.status(409).json({
-                    message: "This manager is already assigned to this property",
+                    message: "This manager already has a pending or existing assignment for this property",
                 });
             }
 
             const assignment = assignmentResult.rows[0];
 
-// 10. Record the manager assignment in the audit log.
-await createAuditLog(
-    {
-        userId: req.session.userId,
-        action: "MANAGER_ASSIGNED",
-        entityType: "property_manager_assignment",
-        entityId: assignment.id,
-        details: {
-            propertyId: propertyId,
-            managerUserId: manager.id,
-            managerName: manager.full_name,
-            managerEmail: manager.email,
-            assignedByRole: req.session.role,
-        },
-    },
-    client
-);
+            // 10. Record the pending assignment in the audit log.
+            await createAuditLog(
+                {
+                    userId: req.session.userId,
+                    action: "MANAGER_ASSIGNMENT_PENDING",
+                    entityType: "property_manager_assignment",
+                    entityId: assignment.id,
+                    details: {
+                        propertyId: property.id,
+                        propertyName: property.property_name,
+                        managerUserId: manager.id,
+                        managerName: manager.full_name,
+                        managerEmail: manager.email,
+                        assignmentStatus: "pending",
+                        assignedByRole: req.session.role,
+                    },
+                },
+                client
+            );
 
-// 11. Commit transaction
-await client.query("COMMIT");
-
-
-           
+            // 11. Commit the transaction.
+            await client.query("COMMIT");
 
             return res.status(201).json({
-                message: "Property manager assigned successfully",
+                message: "Manager assignment created successfully. Awaiting landlord approval.",
                 manager: {
                     id: manager.id,
                     full_name: manager.full_name,
@@ -1676,7 +1728,7 @@ await client.query("COMMIT");
             console.error("Assign manager error:", error.message);
 
             return res.status(500).json({
-                message: "Failed to assign property manager",
+                message: "Failed to create manager assignment",
             });
 
         } finally {
@@ -1688,37 +1740,251 @@ await client.query("COMMIT");
 );
 
 
+const managerAssignmentRejectionSchema = z.object({
+    reason: z.string().trim().min(5).max(500),
+});
+
+async function reviewManagerAssignment(req, res, decision) {
+    const propertyId = req.params.id;
+    const assignmentId = req.params.assignmentId;
+
+    if (
+        !z.uuid().safeParse(propertyId).success ||
+        !z.uuid().safeParse(assignmentId).success
+    ) {
+        return res.status(400).json({
+            message: "Invalid property or assignment ID",
+        });
+    }
+
+    let rejectionReason = null;
+
+    if (decision === "rejected") {
+        const validation =
+            managerAssignmentRejectionSchema.safeParse(req.body);
+
+        if (!validation.success) {
+            return res.status(400).json({
+                message: "A rejection reason of 5 to 500 characters is required",
+                errors: validation.error.issues,
+            });
+        }
+
+        rejectionReason = validation.data.reason;
+    }
+
+    let client;
+    let transactionStarted = false;
+
+    try {
+        client = await pool.connect();
+
+        await client.query("BEGIN");
+        transactionStarted = true;
+
+        // Confirm that the landlord owns this property.
+        const propertyResult = await client.query(
+            `SELECT p.id
+             FROM properties p
+             JOIN landlord_profiles lp
+                ON lp.id = p.landlord_id
+             WHERE p.id = $1
+             AND lp.user_id = $2
+             FOR UPDATE OF p`,
+            [propertyId, req.session.userId]
+        );
+
+        if (propertyResult.rows.length === 0) {
+            await client.query("ROLLBACK");
+            transactionStarted = false;
+
+            return res.status(404).json({
+                message: "Property not found or you do not own it",
+            });
+        }
+
+        // Lock the specific assignment being reviewed.
+        const assignmentResult = await client.query(
+            `SELECT
+                pm.id,
+                pm.manager_user_id,
+                pm.status,
+                pm.revoked_at,
+                u.full_name
+             FROM property_managers pm
+             JOIN users u
+                ON u.id = pm.manager_user_id
+             WHERE pm.id = $1
+             AND pm.property_id = $2
+             FOR UPDATE OF pm`,
+            [assignmentId, propertyId]
+        );
+
+        if (assignmentResult.rows.length === 0) {
+            await client.query("ROLLBACK");
+            transactionStarted = false;
+
+            return res.status(404).json({
+                message: "Manager assignment not found",
+            });
+        }
+
+        const assignment = assignmentResult.rows[0];
+
+        if (assignment.revoked_at !== null) {
+            await client.query("ROLLBACK");
+            transactionStarted = false;
+
+            return res.status(409).json({
+                message: "This manager assignment has been revoked",
+            });
+        }
+
+        if (assignment.status !== "pending") {
+            await client.query("ROLLBACK");
+            transactionStarted = false;
+
+            return res.status(409).json({
+                message: `This assignment is already ${assignment.status}`,
+            });
+        }
+
+        // Approve or reject the pending assignment.
+        const updateResult = await client.query(
+            `UPDATE property_managers
+             SET
+                status = $1,
+                approved_by = $2,
+                approved_at = NOW(),
+                rejection_reason = $3
+             WHERE id = $4
+             AND property_id = $5
+             RETURNING
+                id,
+                manager_user_id,
+                property_id,
+                status,
+                approved_by,
+                approved_at,
+                rejection_reason`,
+            [
+                decision,
+                req.session.userId,
+                rejectionReason,
+                assignmentId,
+                propertyId,
+            ]
+        );
+
+        const updatedAssignment = updateResult.rows[0];
+
+        // Record the review in the same transaction.
+        await createAuditLog(
+            {
+                userId: req.session.userId,
+                action:
+                    decision === "approved"
+                        ? "MANAGER_ASSIGNMENT_APPROVED"
+                        : "MANAGER_ASSIGNMENT_REJECTED",
+                entityType: "property_manager_assignment",
+                entityId: assignmentId,
+                details: {
+                    propertyId,
+                    managerId: assignment.manager_user_id,
+                    managerName: assignment.full_name,
+                    decision,
+                    rejectionReason,
+                },
+            },
+            client
+        );
+
+        await client.query("COMMIT");
+        transactionStarted = false;
+
+        return res.status(200).json({
+            message:
+                decision === "approved"
+                    ? "Manager assignment approved successfully"
+                    : "Manager assignment rejected successfully",
+            assignment: updatedAssignment,
+        });
+
+    } catch (error) {
+        if (client && transactionStarted) {
+            await client.query("ROLLBACK").catch(() => {});
+        }
+
+        console.error(
+            "Review manager assignment error:",
+            error.message
+        );
+
+        return res.status(500).json({
+            message: "Failed to review manager assignment",
+        });
+
+    } finally {
+        if (client) {
+            client.release();
+        }
+    }
+}
+
+router.post(
+    "/:id/managers/assignments/:assignmentId/approve",
+    requireAuth,
+    requireRole("landlord"),
+    async (req, res) => {
+        return reviewManagerAssignment(req, res, "approved");
+    }
+);
+
+router.post(
+    "/:id/managers/assignments/:assignmentId/reject",
+    requireAuth,
+    requireRole("landlord"),
+    async (req, res) => {
+        return reviewManagerAssignment(req, res, "rejected");
+    }
+);
+
+
 router.get(
     "/:id/managers",
     requireAuth,
     requireRole("landlord", "platform_admin"),
     async (req, res) => {
-
         const propertyId = req.params.id;
         const status = req.query.status || "active";
 
-        // 1. Validate property ID
-        const idValidation = z.uuid().safeParse(propertyId);
-
-        if (!idValidation.success) {
+        if (!z.uuid().safeParse(propertyId).success) {
             return res.status(400).json({
                 message: "Invalid property ID",
             });
         }
 
-        // 2. Validate status filter
-        if (!["active", "all"].includes(status)) {
+        const allowedStatuses = [
+            "active",
+            "pending",
+            "approved",
+            "rejected",
+            "revoked",
+            "all",
+        ];
+
+        if (!allowedStatuses.includes(status)) {
             return res.status(400).json({
                 message: "Invalid manager status filter",
+                allowedStatuses,
             });
         }
 
         try {
             let propertyResult;
 
-            // 3. Verify property access
+            // Verify property access.
             if (req.session.role === "landlord") {
-
                 const landlordResult = await pool.query(
                     `SELECT id
                      FROM landlord_profiles
@@ -1732,18 +1998,14 @@ router.get(
                     });
                 }
 
-                const landlordId = landlordResult.rows[0].id;
-
                 propertyResult = await pool.query(
                     `SELECT id
                      FROM properties
                      WHERE id = $1
                      AND landlord_id = $2`,
-                    [propertyId, landlordId]
+                    [propertyId, landlordResult.rows[0].id]
                 );
-
             } else {
-
                 propertyResult = await pool.query(
                     `SELECT id
                      FROM properties
@@ -1758,7 +2020,6 @@ router.get(
                 });
             }
 
-            // 4. Retrieve manager assignments
             let query = `
                 SELECT
                     pm.id AS assignment_id,
@@ -1766,36 +2027,65 @@ router.get(
                     u.full_name,
                     u.email,
                     u.is_active AS manager_account_active,
+
+                    pm.status,
                     pm.assigned_at,
                     pm.revoked_at,
+                    pm.approved_at,
+                    pm.rejection_reason,
+
                     assigner.full_name AS assigned_by_name,
+                    approver.full_name AS reviewed_by_name,
                     revoker.full_name AS revoked_by_name,
+
                     CASE
-                        WHEN pm.revoked_at IS NULL THEN 'active'
-                        ELSE 'revoked'
+                        WHEN pm.revoked_at IS NOT NULL
+                            THEN 'revoked'
+                        ELSE pm.status
                     END AS assignment_status
+
                 FROM property_managers pm
+
                 JOIN users u
                     ON pm.manager_user_id = u.id
+
                 JOIN users assigner
                     ON pm.assigned_by = assigner.id
+
+                LEFT JOIN users approver
+                    ON pm.approved_by = approver.id
+
                 LEFT JOIN users revoker
                     ON pm.revoked_by = revoker.id
+
                 WHERE pm.property_id = $1
             `;
 
-            const values = [propertyId];
-
-            // 5. Apply active filter when requested
-            if (status === "active") {
-                query += " AND pm.revoked_at IS NULL";
+            if (status === "active" || status === "approved") {
+                query += `
+                    AND pm.status = 'approved'
+                    AND pm.revoked_at IS NULL
+                `;
+            } else if (status === "pending") {
+                query += `
+                    AND pm.status = 'pending'
+                    AND pm.revoked_at IS NULL
+                `;
+            } else if (status === "rejected") {
+                query += `
+                    AND pm.status = 'rejected'
+                    AND pm.revoked_at IS NULL
+                `;
+            } else if (status === "revoked") {
+                query += `
+                    AND pm.revoked_at IS NOT NULL
+                `;
             }
 
             query += " ORDER BY pm.assigned_at DESC";
 
-            const result = await pool.query(query, values);
+            const result = await pool.query(query, [propertyId]);
 
-            // 6. Return results
             return res.status(200).json({
                 message: "Property manager assignments retrieved successfully",
                 property_id: propertyId,
@@ -1805,8 +2095,10 @@ router.get(
             });
 
         } catch (error) {
-
-            console.error("Get property managers error:", error.message);
+            console.error(
+                "Get property managers error:",
+                error.message
+            );
 
             return res.status(500).json({
                 message: "Failed to retrieve property managers",
@@ -1815,6 +2107,7 @@ router.get(
     }
 );
 
+
 const inviteTenantSchema = z.object({
     email: z.email().trim().toLowerCase().max(254),
 });
@@ -1822,22 +2115,12 @@ const inviteTenantSchema = z.object({
 router.post(
     "/:id/tenants/invite",
     requireAuth,
-    requireRole("landlord", "platform_admin"),
+    requireRole("landlord", "property_manager"),
     async (req, res) => {
         const requestId = crypto.randomUUID();
         const propertyId = req.params.id;
 
-        console.log("\n========================================");
-        console.log("[TENANT INVITATION] New request");
-        console.log("[REQUEST ID]", requestId);
-        console.log("[PROPERTY ID]", propertyId);
-        console.log("[USER ID]", req.session.userId);
-        console.log("[ROLE]", req.session.role);
-        console.log("========================================");
-
         if (!z.uuid().safeParse(propertyId).success) {
-            console.error("[INVITATION ERROR] Invalid property ID");
-
             return res.status(400).json({
                 message: "Invalid property ID",
             });
@@ -1846,8 +2129,6 @@ router.post(
         const validation = inviteTenantSchema.safeParse(req.body);
 
         if (!validation.success) {
-            console.error("[INVITATION ERROR] Email validation failed");
-
             return res.status(400).json({
                 message: "Invalid tenant email",
                 errors: validation.error.issues,
@@ -1857,17 +2138,12 @@ router.post(
         const email = validation.data.email;
 
         let client;
+        let transactionCommitted = false;
 
         try {
-            console.log("[DATABASE] Connecting to PostgreSQL...");
-
             client = await pool.connect();
 
-            console.log("[DATABASE SUCCESS] Connected");
-
             await client.query("BEGIN");
-
-            console.log("[DATABASE] Transaction started");
 
             // 1. Verify property access and lock the property.
             let propertyQuery;
@@ -1881,6 +2157,7 @@ router.post(
                         ON lp.id = p.landlord_id
                     WHERE p.id = $1
                     AND lp.user_id = $2
+                
                     AND p.is_active = TRUE
                     FOR UPDATE OF p
                 `;
@@ -1889,19 +2166,36 @@ router.post(
                     propertyId,
                     req.session.userId,
                 ];
-            } else {
+
+            } else if (req.session.role === "property_manager") {
+                // A property manager may invite tenants only to a property
+                // where they currently have an active manager assignment.
                 propertyQuery = `
-                    SELECT id, property_name
-                    FROM properties
-                    WHERE id = $1
-                    AND is_active = TRUE
-                    FOR UPDATE
+                    SELECT p.id, p.property_name
+                    FROM properties p
+                    JOIN property_managers pm
+                        ON pm.property_id = p.id
+                    WHERE p.id = $1
+                    AND pm.manager_user_id = $2
+                    AND pm.status = 'approved'
+                    AND pm.revoked_at IS NULL
+                    AND p.is_active = TRUE
+                    FOR UPDATE OF p
                 `;
 
-                propertyValues = [propertyId];
-            }
+                propertyValues = [
+                    propertyId,
+                    req.session.userId,
+                ];
 
-            console.log("[DATABASE] Checking property ownership...");
+            } else {
+                // Defensive fallback: this route must never allow other roles.
+                await client.query("ROLLBACK");
+
+                return res.status(403).json({
+                    message: "You are not permitted to invite tenants",
+                });
+            }
 
             const propertyResult = await client.query(
                 propertyQuery,
@@ -1909,8 +2203,6 @@ router.post(
             );
 
             if (propertyResult.rows.length === 0) {
-                console.error("[INVITATION ERROR] Property not found or access denied");
-
                 await client.query("ROLLBACK");
 
                 return res.status(404).json({
@@ -1920,11 +2212,7 @@ router.post(
 
             const property = propertyResult.rows[0];
 
-            console.log("[INVITATION] Property verified:", property.property_name);
-
             // 2. Check existing user account.
-            console.log("[DATABASE] Checking existing tenant account...");
-
             const userResult = await client.query(
                 `
                     SELECT id, role, is_active
@@ -1938,11 +2226,7 @@ router.post(
             if (userResult.rows.length > 0) {
                 const existingUser = userResult.rows[0];
 
-                console.log("[INVITATION] Existing account found");
-
                 if (existingUser.role !== "tenant") {
-                    console.error("[INVITATION ERROR] Account has another role");
-
                     await client.query("ROLLBACK");
 
                     return res.status(409).json({
@@ -1951,8 +2235,6 @@ router.post(
                 }
 
                 if (!existingUser.is_active) {
-                    console.error("[INVITATION ERROR] Tenant account is inactive");
-
                     await client.query("ROLLBACK");
 
                     return res.status(409).json({
@@ -1961,8 +2243,6 @@ router.post(
                 }
 
                 // 3. Check existing property association.
-                console.log("[DATABASE] Checking tenant-property association...");
-
                 const associationResult = await client.query(
                     `
                         SELECT pt.id, pt.status
@@ -1983,8 +2263,6 @@ router.post(
                     const association = associationResult.rows[0];
 
                     if (association.status === "active") {
-                        console.error("[INVITATION ERROR] Tenant already active");
-
                         await client.query("ROLLBACK");
 
                         return res.status(409).json({
@@ -1993,8 +2271,6 @@ router.post(
                     }
 
                     if (association.status === "pending") {
-                        console.error("[INVITATION ERROR] Association already pending");
-
                         await client.query("ROLLBACK");
 
                         return res.status(409).json({
@@ -2002,14 +2278,10 @@ router.post(
                         });
                     }
                 }
-            } else {
-                console.log("[INVITATION] No existing account. New tenant will register.");
             }
 
             // 4. Expire old invitations.
-            console.log("[DATABASE] Expiring old invitations...");
-
-            const expiredResult = await client.query(
+            await client.query(
                 `
                     UPDATE tenant_invitations
                     SET status = 'expired'
@@ -2021,14 +2293,7 @@ router.post(
                 [propertyId, email]
             );
 
-            console.log(
-                "[DATABASE] Old invitations expired:",
-                expiredResult.rowCount
-            );
-
-            // 5. Generate secure token.
-            console.log("[INVITATION] Generating secure token...");
-
+            // 5. Generate a secure token.
             const invitationToken = crypto
                 .randomBytes(32)
                 .toString("hex");
@@ -2038,125 +2303,180 @@ router.post(
                 .update(invitationToken)
                 .digest("hex");
 
-            console.log("[INVITATION SUCCESS] Token generated (value hidden)");
-
             // 6. Set expiry.
             const expiresAt = new Date(
                 Date.now() + 24 * 60 * 60 * 1000
             );
 
-            // 7. Save invitation.
-            console.log("[DATABASE] Saving invitation...");
-
-            const invitationResult = await client.query(
-                `
-                    INSERT INTO tenant_invitations (
-                        property_id,
-                        invited_email,
-                        invited_by,
-                        token_hash,
-                        expires_at
-                    )
-                    VALUES ($1, $2, $3, $4, $5)
-                    RETURNING
-                        id,
-                        property_id,
-                        invited_email,
-                        status,
-                        expires_at,
-                        created_at
-                `,
-                [
-                    propertyId,
-                    email,
-                    req.session.userId,
-                    tokenHash,
-                    expiresAt,
-                ]
-            );
-
-            console.log(
-                "[DATABASE SUCCESS] Invitation saved:",
-                invitationResult.rows[0].id
-            );
-
-            // 8. Build invitation link.
+            // 7. Validate the frontend URL before saving the invitation.
             const frontendUrl = process.env.CLIENT_URL;
 
-            if (!frontendUrl) {
-                throw new Error("CLIENT_URL is missing from environment variables");
+            if (!frontendUrl || !frontendUrl.trim()) {
+                throw new Error(
+                    "CLIENT_URL is missing from environment variables"
+                );
             }
 
             const invitationLink =
                 `${frontendUrl.replace(/\/+$/, "")}` +
                 `/tenant-invitations/accept?token=${encodeURIComponent(invitationToken)}`;
 
-            // 9. Send email.
-            console.log("[EMAIL] Starting tenant invitation email...");
-            console.log("[EMAIL] Recipient:", email);
-            console.log("[EMAIL] Property:", property.property_name);
-
-            const emailResult = await sendTenantInvitationEmail(
-                email,
-                invitationLink,
-                property.property_name
+            // 8. Check for an existing valid pending invitation.
+            const existingInvitationResult = await client.query(
+                `
+                    SELECT id
+                    FROM tenant_invitations
+                    WHERE property_id = $1
+                    AND LOWER(invited_email) = $2
+                    AND status = 'pending'
+                    AND expires_at > NOW()
+                    FOR UPDATE
+                `,
+                [propertyId, email]
             );
 
-            console.log("[EMAIL SUCCESS] Resend accepted invitation");
-            console.log("[EMAIL ID]", emailResult?.id || "Not provided");
+            let invitation;
+            let isResend = false;
 
-            // 10. Commit transaction.
-            console.log("[DATABASE] Committing invitation transaction...");
+            if (existingInvitationResult.rows.length > 0) {
+                // Rotate the existing invitation token.
+                // The previous invitation link will no longer be valid.
+                isResend = true;
 
+                const updateResult = await client.query(
+                    `
+                        UPDATE tenant_invitations
+                        SET token_hash = $1,
+                            expires_at = $2,
+                            invited_by = $3
+                        WHERE id = $4
+                        RETURNING
+                            id,
+                            property_id,
+                            invited_email,
+                            status,
+                            expires_at,
+                            created_at
+                    `,
+                    [
+                        tokenHash,
+                        expiresAt,
+                        req.session.userId,
+                        existingInvitationResult.rows[0].id,
+                    ]
+                );
+
+                invitation = updateResult.rows[0];
+
+            } else {
+                // Create a new invitation if no valid pending invitation exists.
+                const insertResult = await client.query(
+                    `
+                        INSERT INTO tenant_invitations (
+                            property_id,
+                            invited_email,
+                            invited_by,
+                            token_hash,
+                            expires_at
+                        )
+                        VALUES ($1, $2, $3, $4, $5)
+                        RETURNING
+                            id,
+                            property_id,
+                            invited_email,
+                            status,
+                            expires_at,
+                            created_at
+                    `,
+                    [
+                        propertyId,
+                        email,
+                        req.session.userId,
+                        tokenHash,
+                        expiresAt,
+                    ]
+                );
+
+                invitation = insertResult.rows[0];
+            }
+
+            // 9. Commit the invitation before attempting email delivery.
             await client.query("COMMIT");
+            transactionCommitted = true;
 
-            console.log("[INVITATION COMPLETE] Tenant invitation successful");
-            console.log("[REQUEST ID]", requestId);
-            console.log("========================================\n");
+            // Release the database connection before making the SMTP request.
+            client.release();
+            client = null;
 
-            return res.status(201).json({
-                message: "Tenant invitation email sent successfully",
-                invitation: invitationResult.rows[0],
+            // 10. Send the invitation email after the database commit.
+            try {
+                await sendTenantInvitationEmail(
+                    email,
+                    invitationLink,
+                    property.property_name
+                );
+
+            } catch (emailError) {
+                console.error(
+                    "[TENANT INVITATION EMAIL ERROR]:",
+                    {
+                        requestId,
+                        errorMessage: emailError.message,
+                    }
+                );
+
+                return res.status(502).json({
+                    message: "The tenant invitation was saved, but the email could not be delivered. Please retry the invitation.",
+                    invitation,
+                    requestId,
+                });
+            }
+
+            // 11. Return success.
+            return res.status(isResend ? 200 : 201).json({
+                message: isResend
+                    ? "Tenant invitation resent successfully"
+                    : "Tenant invitation created and email sent successfully",
+                invitation,
             });
 
         } catch (error) {
-            if (client) {
+            // Only roll back if the transaction has not already committed.
+            if (client && !transactionCommitted) {
                 try {
                     await client.query("ROLLBACK");
-                    console.error("[DATABASE] Transaction rolled back");
                 } catch (rollbackError) {
-                    console.error("[DATABASE ROLLBACK ERROR]", rollbackError.message);
+                    console.error(
+                        "Tenant invitation rollback error:",
+                        rollbackError.message
+                    );
                 }
             }
 
-            console.error("\n[TENANT INVITATION FAILED]");
-            console.error("[REQUEST ID]", requestId);
-            console.error("[ERROR MESSAGE]", error.message);
-            console.error("[ERROR CODE]", error.code || "Not provided");
-            console.error("[ERROR STACK]", error.stack);
-            console.error("========================================\n");
+            console.error("Tenant invitation failed:", {
+                requestId,
+                errorCode: error.code || "NOT_PROVIDED",
+                errorMessage: error.message,
+            });
 
             if (error.code === "23505") {
                 return res.status(409).json({
-                    message: "A pending invitation already exists for this email and property",
+                    message: "A pending invitation already exists for this email and property. Please retry the invitation.",
+                    requestId,
                 });
             }
 
             return res.status(500).json({
-                message: "Failed to send tenant invitation email",
+                message: "Failed to create tenant invitation",
                 requestId,
             });
 
         } finally {
             if (client) {
                 client.release();
-                console.log("[DATABASE] Connection released");
             }
         }
     }
 );
-
-
-
 
 module.exports = router;

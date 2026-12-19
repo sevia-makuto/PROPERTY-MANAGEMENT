@@ -105,6 +105,7 @@ async function getLeases(userContext, status = "all") {
                         FROM property_managers pm
                         WHERE pm.property_id = p.id
                         AND pm.manager_user_id = $2
+                        AND pm.status = 'approved'
                         AND pm.revoked_at IS NULL
                     )
                 )
@@ -210,6 +211,7 @@ async function getLeaseById(userContext, leaseId) {
                     WHERE pm.property_id = p.id
                     AND pm.manager_user_id = $3
                     AND pm.revoked_at IS NULL
+                    AND pm.status = 'approved'
                 )
             )
 
@@ -305,6 +307,7 @@ async function getLeaseHistory(userContext, leaseId) {
                         WHERE pm.property_id = p.id
                         AND pm.manager_user_id = $3
                         AND pm.revoked_at IS NULL
+                        AND pm.status = 'approved'
                     )
                 )
 

@@ -9,10 +9,35 @@ async function requireAuth(req, res, next) {
         });
     }
 
+    // Helper: destroy the session and clear the authentication cookie.
+    function destroySession(statusCode, responseBody) {
+        return req.session.destroy((error) => {
+            if (error) {
+                console.error(
+                    "Session destruction error:",
+                    error.message
+                );
+            }
+
+            res.clearCookie("manageasy.sid", {
+                httpOnly: true,
+                secure: process.env.NODE_ENV === "production",
+                sameSite: "lax",
+                path: "/",
+            });
+
+            return res.status(statusCode).json(responseBody);
+        });
+    }
+
     try {
-        // 2. Check the account's current status in PostgreSQL.
+        // 2. Retrieve the account's current status from PostgreSQL.
         const result = await pool.query(
-            `SELECT id, is_active
+            `SELECT
+                id,
+                is_active,
+                role,
+                approval_status
              FROM users
              WHERE id = $1`,
             [req.session.userId]
@@ -22,29 +47,48 @@ async function requireAuth(req, res, next) {
 
         // 3. Reject missing or deactivated accounts.
         if (!user || !user.is_active) {
-            return req.session.destroy((error) => {
-                if (error) {
-                    console.error("Session destruction error:", error.message);
-                }
-
-                res.clearCookie("manageasy.sid", {
-                    httpOnly: true,
-                    secure: process.env.NODE_ENV === "production",
-                    sameSite: "lax",
-                    path: "/",
-                });
-
-                return res.status(403).json({
-                    message: "Your account is inactive or no longer exists. Please contact the administrator.",
-                });
+            return destroySession(403, {
+                message:
+                    "Your account is inactive or no longer exists. Please contact the administrator.",
             });
         }
 
-        // 4. Account is active. Continue to the protected route.
+        // 4. Only landlords require administrator approval.
+        if (user.role === "landlord") {
+
+            if (user.approval_status === "pending") {
+                return destroySession(403, {
+                    code: "LANDLORD_APPROVAL_PENDING",
+                    message:
+                        "Your landlord account is awaiting administrator approval.",
+                });
+            }
+
+            if (user.approval_status === "rejected") {
+                return destroySession(403, {
+                    code: "LANDLORD_APPROVAL_REJECTED",
+                    message:
+                        "Your landlord registration was not approved. Please contact the administrator.",
+                });
+            }
+
+            if (user.approval_status !== "approved") {
+                return destroySession(403, {
+                    code: "LANDLORD_APPROVAL_REQUIRED",
+                    message:
+                        "Your landlord account has not been approved. Please contact the administrator.",
+                });
+            }
+        }
+
+        // 5. Account is active and, where required, approved.
         next();
 
     } catch (error) {
-        console.error("Authentication middleware error:", error.message);
+        console.error(
+            "Authentication middleware error:",
+            error.message
+        );
 
         return res.status(500).json({
             message: "An internal server error occurred.",

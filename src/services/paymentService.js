@@ -280,6 +280,7 @@ async function confirmPayment(paymentId, userId) {
                 FROM property_managers
                 WHERE manager_user_id = $1
                   AND property_id = $2
+                  AND status = 'approved'
                   AND revoked_at IS NULL
                 FOR UPDATE
                 `,

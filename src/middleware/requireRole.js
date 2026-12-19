@@ -1,3 +1,6 @@
+
+const requireApprovedLandlord = require("./requireApprovedLandlord");
+
 function requireRole(...allowedRoles) {
     return (req, res, next) => {
         if (!req.session || !req.session.userId) {
@@ -12,7 +15,16 @@ function requireRole(...allowedRoles) {
             });
         }
 
-        next();
+        // Landlords must be approved before accessing
+        // routes that permit the landlord role.
+        if (
+            req.session.role === "landlord" &&
+            allowedRoles.includes("landlord")
+        ) {
+            return requireApprovedLandlord(req, res, next);
+        }
+
+        return next();
     };
 }
 

@@ -25,7 +25,9 @@ function checkEmailConfiguration() {
 
     for (const variable of requiredVariables) {
         if (!process.env[variable]) {
-            throw new Error(`${variable} is missing from your .env file.`);
+            throw new Error(
+                `${variable} is missing from your .env file.`
+            );
         }
     }
 
@@ -55,7 +57,9 @@ async function sendEmail({ to, subject, html, text }) {
     checkEmailConfiguration();
 
     if (!to || !subject || !html || !text) {
-        throw new Error("Recipient, subject, HTML and text are required.");
+        throw new Error(
+            "Recipient, subject, HTML and text are required."
+        );
     }
 
     console.log("[EMAIL] Preparing Gmail SMTP email...");
@@ -92,18 +96,30 @@ async function sendEmail({ to, subject, html, text }) {
 
 async function sendPasswordResetEmail(email, resetLink) {
     const html = `
-        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto;">
+        <div style="font-family: Arial, sans-serif;
+                    max-width: 600px; margin: auto;">
+
             <h2>Reset your Manageasy password</h2>
-            <p>We received a request to reset your password.</p>
+
+            <p>
+                We received a request to reset your password.
+            </p>
+
             <p>
                 <a href="${escapeHtml(resetLink)}"
-                   style="background: #123b35; color: white;
-                   padding: 12px 20px; text-decoration: none;
-                   border-radius: 5px;">
+                   style="background: #123b35;
+                          color: white;
+                          padding: 12px 20px;
+                          text-decoration: none;
+                          border-radius: 5px;">
                     Reset Password
                 </a>
             </p>
-            <p>If you did not request this, you can ignore this email.</p>
+
+            <p>
+                If you did not request this, you can ignore this email.
+            </p>
+
             <p>Manageasy Team</p>
         </div>
     `;
@@ -128,29 +144,172 @@ Manageasy Team
 }
 
 // ==========================================
+// GENERIC EMAIL OTP VERIFICATION
+// ==========================================
+
+async function sendEmailOtp(email, otp, purpose = "email verification") {
+    if (
+        !email ||
+        typeof otp !== "string" ||
+        !/^\d{6}$/.test(otp)
+    ) {
+        throw new Error(
+            "A valid email address and six-digit OTP are required."
+        );
+    }
+
+    const safePurpose = escapeHtml(purpose);
+
+    const html = `
+        <div style="font-family: Arial, sans-serif;
+                    max-width: 600px;
+                    margin: auto;
+                    color: #333;">
+
+            <div style="background: #123b35;
+                        padding: 20px;
+                        color: white;">
+
+                <h2>Manageasy</h2>
+                <p>Email Verification</p>
+
+            </div>
+
+            <div style="padding: 25px;">
+
+                <h2>Verify your email address</h2>
+
+                <p>
+                    Use the verification code below for
+                    <strong>${safePurpose}</strong>.
+                </p>
+
+                <div style="background: #f5f7f6;
+                            padding: 20px;
+                            text-align: center;
+                            margin: 20px 0;
+                            border-radius: 8px;">
+
+                    <h1 style="letter-spacing: 8px;
+                               color: #123b35;
+                               font-size: 32px;">
+                        ${otp}
+                    </h1>
+
+                </div>
+
+                <p>
+                    This verification code expires in
+                    <strong>5 minutes</strong>.
+                </p>
+
+                <p>
+                    Never share this code with anyone.
+                    Manageasy will never ask you to disclose it.
+                </p>
+
+                <p>
+                    If you did not request this verification,
+                    you can ignore this email.
+                </p>
+
+                <p>Regards,<br>Manageasy Team</p>
+
+            </div>
+        </div>
+    `;
+
+    const text = `
+MANAGEASY EMAIL VERIFICATION
+
+Purpose: ${purpose}
+
+Your six-digit verification code is:
+
+${otp}
+
+This code expires in 5 minutes.
+
+Never share this code with anyone.
+
+If you did not request this verification, ignore this email.
+
+Manageasy Team
+    `;
+
+    return sendEmail({
+        to: email,
+        subject: "Manageasy - Email Verification Code",
+        html,
+        text,
+    });
+}
+
+// ==========================================
+// BACKWARD-COMPATIBLE TENANT OTP EMAIL
+// ==========================================
+
+async function sendTenantOtpEmail(email, otp, propertyName) {
+    return sendEmailOtp(
+        email,
+        otp,
+        `tenant invitation for ${propertyName || "your property"}`
+    );
+}
+
+// ==========================================
 // TENANT INVITATION EMAIL
 // ==========================================
 
-async function sendTenantInvitationEmail(email, invitationLink, propertyName) {
-    const safePropertyName = escapeHtml(propertyName || "your property");
+async function sendTenantInvitationEmail(
+    email,
+    invitationLink,
+    propertyName
+) {
+    const safePropertyName = escapeHtml(
+        propertyName || "your property"
+    );
+
     const safeLink = escapeHtml(invitationLink);
 
     const html = `
-        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; color: #333;">
-            <h2 style="color: #123b35;">Welcome to Manageasy</h2>
-            <p>You have been invited to join
-            <strong>${safePropertyName}</strong> as a tenant.</p>
-            <p>Accept your invitation and complete your account setup.</p>
+        <div style="font-family: Arial, sans-serif;
+                    max-width: 600px;
+                    margin: auto;
+                    color: #333;">
+
+            <h2 style="color: #123b35;">
+                Welcome to Manageasy
+            </h2>
+
+            <p>
+                You have been invited to join
+                <strong>${safePropertyName}</strong>
+                as a tenant.
+            </p>
+
+            <p>
+                Accept your invitation and complete your account setup.
+            </p>
+
             <p>
                 <a href="${safeLink}"
-                   style="background: #123b35; color: white;
-                   padding: 12px 22px; text-decoration: none;
-                   border-radius: 5px;">
+                   style="background: #123b35;
+                          color: white;
+                          padding: 12px 22px;
+                          text-decoration: none;
+                          border-radius: 5px;">
                     Accept Invitation
                 </a>
             </p>
-            <p>If you were not expecting this invitation, ignore this email.</p>
+
+            <p>
+                If you were not expecting this invitation,
+                ignore this email.
+            </p>
+
             <p>Regards,<br>Manageasy Team</p>
+
         </div>
     `;
 
@@ -174,30 +333,58 @@ Manageasy Team
 }
 
 // ==========================================
-// MANAGER INVITATION EMAIL
+// PROPERTY MANAGER INVITATION EMAIL
 // ==========================================
 
-async function sendManagerInvitationEmail(email, invitationLink, propertyName) {
-    const safePropertyName = escapeHtml(propertyName || "your property");
+async function sendManagerInvitationEmail(
+    email,
+    invitationLink,
+    propertyName
+) {
+    const safePropertyName = escapeHtml(
+        propertyName || "your property"
+    );
+
     const safeLink = escapeHtml(invitationLink);
 
     const html = `
-        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; color: #333;">
-            <h2 style="color: #123b35;">Manageasy Property Manager Invitation</h2>
+        <div style="font-family: Arial, sans-serif;
+                    max-width: 600px;
+                    margin: auto;
+                    color: #333;">
+
+            <h2 style="color: #123b35;">
+                Manageasy Property Manager Invitation
+            </h2>
+
             <p>Hello,</p>
-            <p>You have been invited to manage
-            <strong>${safePropertyName}</strong> on Manageasy.</p>
-            <p>Accept this invitation to access your property manager account.</p>
+
+            <p>
+                You have been invited to manage
+                <strong>${safePropertyName}</strong>
+                on Manageasy.
+            </p>
+
+            <p>
+                Accept this invitation to access your
+                property manager account.
+            </p>
+
             <p>
                 <a href="${safeLink}"
-                   style="background: #123b35; color: white;
-                   padding: 12px 22px; text-decoration: none;
-                   border-radius: 5px;">
+                   style="background: #123b35;
+                          color: white;
+                          padding: 12px 22px;
+                          text-decoration: none;
+                          border-radius: 5px;">
                     Accept Manager Invitation
                 </a>
             </p>
+
             <p>This invitation expires after 24 hours.</p>
+
             <p>Regards,<br>Manageasy Team</p>
+
         </div>
     `;
 
@@ -206,7 +393,7 @@ Manageasy Property Manager Invitation
 
 You have been invited to manage ${propertyName || "your property"}.
 
-Accept your invitation:
+Accept this invitation:
 ${invitationLink}
 
 This invitation expires after 24 hours.
@@ -254,31 +441,60 @@ async function sendMaintenanceNotificationEmail({
     const actionLink = `${clientUrl}${safePath}`;
 
     const html = `
-        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; color: #333;">
-            <div style="background: #123b35; padding: 20px; color: white;">
+        <div style="font-family: Arial, sans-serif;
+                    max-width: 600px;
+                    margin: auto;
+                    color: #333;">
+
+            <div style="background: #123b35;
+                        padding: 20px;
+                        color: white;">
+
                 <h2>Manageasy</h2>
                 <p>Property Management Notifications</p>
+
             </div>
+
             <div style="padding: 25px;">
+
                 <p>Hello ${escapeHtml(recipientName || "there")},</p>
+
                 <h2>${escapeHtml(title)}</h2>
+
                 <p>${escapeHtml(message)}</p>
-                <div style="background: #f5f7f6; padding: 15px;">
-                    <p><strong>Maintenance request:</strong>
-                    ${escapeHtml(requestTitle)}</p>
-                    <p><strong>Property:</strong>
-                    ${escapeHtml(propertyName)}</p>
-                    <p><strong>Status:</strong>
-                    ${escapeHtml(status || "Not specified")}</p>
+
+                <div style="background: #f5f7f6;
+                            padding: 15px;">
+
+                    <p>
+                        <strong>Maintenance request:</strong>
+                        ${escapeHtml(requestTitle)}
+                    </p>
+
+                    <p>
+                        <strong>Property:</strong>
+                        ${escapeHtml(propertyName)}
+                    </p>
+
+                    <p>
+                        <strong>Status:</strong>
+                        ${escapeHtml(status || "Not specified")}
+                    </p>
+
                 </div>
+
                 <p>
                     <a href="${escapeHtml(actionLink)}"
-                       style="background: #123b35; color: white;
-                       padding: 12px 22px; text-decoration: none;">
+                       style="background: #123b35;
+                              color: white;
+                              padding: 12px 22px;
+                              text-decoration: none;">
                         View Maintenance Request
                     </a>
                 </p>
+
                 <p>Regards,<br>Manageasy Team</p>
+
             </div>
         </div>
     `;
@@ -316,29 +532,57 @@ Manageasy Team
 
 async function sendLandlordInvitationEmail(email, invitationLink) {
     if (!email || !invitationLink) {
-        throw new Error("Landlord email and invitation link are required.");
+        throw new Error(
+            "Landlord email and invitation link are required."
+        );
     }
 
     const safeLink = escapeHtml(invitationLink);
 
     const html = `
-        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; color: #333;">
-            <h2 style="color: #123b35;">Welcome to Manageasy</h2>
+        <div style="font-family: Arial, sans-serif;
+                    max-width: 600px;
+                    margin: auto;
+                    color: #333;">
+
+            <h2 style="color: #123b35;">
+                Welcome to Manageasy
+            </h2>
+
             <p>Hello,</p>
-            <p>You have been invited by a Manageasy platform administrator
-            to create a landlord account.</p>
-            <p>Use the button below to complete your registration.</p>
+
+            <p>
+                You have been invited by a Manageasy platform administrator
+                to create a landlord account.
+            </p>
+
+            <p>
+                Use the button below to complete your registration.
+            </p>
+
             <p>
                 <a href="${safeLink}"
-                   style="background: #123b35; color: white;
-                   padding: 12px 22px; text-decoration: none;
-                   border-radius: 5px;">
+                   style="background: #123b35;
+                          color: white;
+                          padding: 12px 22px;
+                          text-decoration: none;
+                          border-radius: 5px;">
                     Create Landlord Account
                 </a>
             </p>
-            <p>This invitation expires after 24 hours and can only be used once.</p>
-            <p>If you were not expecting this invitation, ignore this email.</p>
+
+            <p>
+                This invitation expires after 24 hours
+                and can only be used once.
+            </p>
+
+            <p>
+                If you were not expecting this invitation,
+                ignore this email.
+            </p>
+
             <p>Regards,<br>Manageasy Team</p>
+
         </div>
     `;
 
@@ -369,6 +613,8 @@ Manageasy Team
 
 module.exports = {
     sendPasswordResetEmail,
+    sendEmailOtp,
+    sendTenantOtpEmail,
     sendTenantInvitationEmail,
     sendManagerInvitationEmail,
     sendMaintenanceNotificationEmail,

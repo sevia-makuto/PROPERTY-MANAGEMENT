@@ -496,6 +496,98 @@ Manageasy Team
 }
 
 // ==========================================
+// PUBLIC ENQUIRY RESPONSE EMAIL
+// ==========================================
+
+async function sendPublicEnquiryResponseEmail({
+    email,
+    customerName,
+    subject,
+    message,
+}) {
+    if (!email || !subject || !message) {
+        throw new Error(
+            "Recipient email, subject and message are required."
+        );
+    }
+
+    // Preserve the real customer email in the database.
+    // Redirect actual delivery to your test inbox in development.
+    const deliveryEmail = getDeliveryEmail(email);
+
+    const safeCustomerName = escapeHtml(
+        customerName || "there"
+    );
+
+    const safeSubject = escapeHtml(subject);
+    const safeMessage = escapeHtml(message);
+
+    const html = `
+        <div style="font-family: Arial, sans-serif;
+                    max-width: 600px;
+                    margin: auto;
+                    color: #333;
+                    line-height: 1.6;">
+
+            <div style="background: #123b35;
+                        padding: 20px;
+                        color: white;">
+
+                <h2 style="margin: 0;">Manageasy</h2>
+
+                <p style="margin: 5px 0 0;">
+                    Customer Support
+                </p>
+
+            </div>
+
+            <div style="padding: 25px;">
+
+                <p>Hello ${safeCustomerName},</p>
+
+                <h3 style="color: #123b35;">
+                    ${safeSubject}
+                </h3>
+
+                <div style="white-space: pre-wrap;
+                            line-height: 1.7;">${safeMessage}</div>
+
+                <p style="margin-top: 30px;">
+                    Thank you for contacting Manageasy.
+                </p>
+
+                <p>
+                    Regards,<br>
+                    Manageasy Support Team
+                </p>
+
+            </div>
+        </div>
+    `;
+
+    const text = `
+Hello ${customerName || "there"},
+
+${subject}
+
+${message}
+
+Thank you for contacting Manageasy.
+
+Regards,
+Manageasy Support Team
+    `;
+
+    return sendEmail({
+        to: deliveryEmail,
+        subject,
+        html,
+        text,
+    });
+}
+
+
+// ==========================================
 // EXPORT FUNCTIONS
 // ==========================================
 
@@ -504,4 +596,5 @@ module.exports = {
     sendTenantInvitationEmail,
     sendManagerInvitationEmail,
     sendMaintenanceNotificationEmail,
+    sendPublicEnquiryResponseEmail,
 };

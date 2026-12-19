@@ -95,14 +95,19 @@ router.post("/register", registrationLimiter, async (req, res) => {
 
         await client.query("BEGIN");
         transactionStarted = true;
-
-        const userResult = await client.query(
-            `INSERT INTO users
-                (full_name, email, password_hash, role)
-             VALUES ($1, $2, $3, $4)
-             RETURNING id, full_name, email, role, created_at`,
-            [full_name, email, passwordHash, "landlord"]
-        );
+const userResult = await client.query(
+    `INSERT INTO users
+        (full_name, email, password_hash, role, approval_status)
+     VALUES ($1, $2, $3, $4, 'pending')
+     RETURNING
+        id,
+        full_name,
+        email,
+        role,
+        approval_status,
+        created_at`,
+    [full_name, email, passwordHash, "landlord"]
+);
 
         const user = userResult.rows[0];
 
@@ -176,6 +181,7 @@ const loginSchema = z.object({
 // LOGIN
 // ==========================================
 
+
 router.post("/login", loginLimiter, loginSlowDown, async (req, res) => {
     const validation = loginSchema.safeParse(req.body);
 
@@ -195,7 +201,8 @@ router.post("/login", loginLimiter, loginSlowDown, async (req, res) => {
                 email,
                 password_hash,
                 role,
-                is_active
+                is_active,
+                approval_status
              FROM users
              WHERE email = $1`,
             [email]
@@ -215,6 +222,7 @@ router.post("/login", loginLimiter, loginSlowDown, async (req, res) => {
             });
         }
 
+        // Verify the password before revealing account approval status.
         const passwordMatches = await bcrypt.compare(
             password,
             user.password_hash
@@ -224,6 +232,33 @@ router.post("/login", loginLimiter, loginSlowDown, async (req, res) => {
             return res.status(401).json({
                 message: "Invalid email or password",
             });
+        }
+
+        // Only landlords require administrator approval.
+        if (user.role === "landlord") {
+            if (user.approval_status === "pending") {
+                return res.status(403).json({
+                    code: "LANDLORD_APPROVAL_PENDING",
+                    message:
+                        "Your landlord account is awaiting administrator approval. You will be able to log in after your application is approved.",
+                });
+            }
+
+            if (user.approval_status === "rejected") {
+                return res.status(403).json({
+                    code: "LANDLORD_APPROVAL_REJECTED",
+                    message:
+                        "Your landlord registration was not approved. Please contact the administrator for further information.",
+                });
+            }
+
+            if (user.approval_status !== "approved") {
+                return res.status(403).json({
+                    code: "LANDLORD_APPROVAL_REQUIRED",
+                    message:
+                        "Your landlord account has not been approved. Please contact the administrator.",
+                });
+            }
         }
 
         await new Promise((resolve, reject) => {
@@ -261,6 +296,7 @@ router.post("/login", loginLimiter, loginSlowDown, async (req, res) => {
         });
     }
 });
+
 
 
 // ==========================================
@@ -793,6 +829,8 @@ router.get("/me", requireAuth, async (req, res) => {
                 u.is_active,
                 u.created_at,
                 u.phone AS manager_phone,
+                u.approval_status,
+                u.rejection_reason,
 
                 lp.phone AS landlord_phone,
                 lp.address AS landlord_address,
@@ -833,6 +871,9 @@ router.get("/me", requireAuth, async (req, res) => {
                 is_active: record.is_active,
                 created_at: record.created_at,
                 phone: record.landlord_phone,
+                approval_status: record.approval_status,
+                rejection_reason: record.rejection_reason,
+
                 address: record.landlord_address,
 
                 landlord_profile: {

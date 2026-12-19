@@ -160,6 +160,7 @@ router.get(
                         ON u.id = pm.manager_user_id
 
                     WHERE pm.property_id = ANY($1::uuid[])
+                    AND pm.status = 'approved'
                     AND pm.revoked_at IS NULL
                     AND u.is_active = true
 
@@ -445,6 +446,7 @@ router.get(
                         ON pm.property_id = p.id
                     WHERE p.id = $1
                     AND pm.manager_user_id = $2
+                    AND pm.status = 'approved'
                     AND pm.revoked_at IS NULL
                     AND p.is_active = true
                 `;
@@ -604,7 +606,9 @@ router.get(
                             SELECT 1
                             FROM property_managers pm
                             WHERE pm.property_id = p.id
+                            
                             AND pm.manager_user_id = $3
+                            AND pm.status = 'approved'
                             AND pm.revoked_at IS NULL
                         )
                     )

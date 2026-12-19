@@ -10,6 +10,13 @@ const helmet = require("helmet");
 const {
     updateLeaseStatuses,
 } = require("./services/leaseLifecycleService");
+const {
+    reconcileMpesaTransactions,
+} = require("./services/mpesaReconciliationService");
+
+const {
+    reconcileSubscriptionMpesaPayments,
+} = require("./services/subscriptionMpesaReconciliationService");
 
 const sessionMiddleware = require("./config/session");
 
@@ -20,6 +27,7 @@ const {
 
 const {
     generalApiLimiter,
+    publicEnquiryLimiter,
 } = require("./middleware/rateLimiters");
 
 const apiRequestLogger = require("./middleware/apiRequestLogger");
@@ -33,6 +41,8 @@ const managerRoutes = require("./routes/managerRoutes");
 const unitRoutes = require("./routes/unitRoutes");
 const tenantInvitationRoutes = require("./routes/tenantInvitationRoutes");
 const adminDashboardRoutes = require("./routes/adminDashboardRoutes");
+const adminEnquiryRoutes =
+    require("./routes/adminEnquiryRoutes");
 const adminLandlordInvitationRoutes = require(
     "./routes/adminLandlordInvitationRoutes"
 );
@@ -40,12 +50,15 @@ const landlordInvitationRoutes = require(
     "./routes/landlordInvitationRoutes"
 );
 
+const supportRoutes = require("./routes/supportRoutes");
+const publicEnquiryRoutes = require("./routes/publicEnquiryRoutes");
 const adminUserRoutes = require("./routes/adminUserRoutes");
 
 const tenantRoutes = require("./routes/tenantRoutes");
 const leaseRoutes = require("./routes/leaseRoutes");
 
 const paymentRoutes = require("./routes/paymentRoutes");
+const subscriptionRoutes = require("./routes/subscriptionRoutes");
 const tenantFinancialRoutes = require("./routes/tenantFinancialRoutes");
 const landlordFinancialRoutes = require("./routes/landlordFinancialRoutes");
 const landlordDashboardRoutes = require("./routes/landlordDashboardRoutes");
@@ -64,7 +77,7 @@ const auditRoutes = require("./routes/auditRoutes");
 const mpesaCallbackRoutes = require("./routes/mpesaCallbackRoutes");
 
 const settingsRoutes = require("./routes/settingsRoutes");
-const supportRoutes = require("./routes/supportRoutes");
+
 
 const knowledgeRoutes = require("./knowledge/knowledge.routes");
 
@@ -160,18 +173,24 @@ app.use((req, res, next) => {
 // DISABLE PUBLIC LANDLORD REGISTRATION
 // ==========================================
 
-app.post("/api/auth/register", (req, res) => {
-    return res.status(410).json({
-        message: "Public registration is disabled. A valid landlord invitation is required.",
-        code: "INVITATION_REQUIRED",
-    });
-});
+// app.post("/api/auth/register", (req, res) => {
+//     return res.status(410).json({
+//         message: "Public registration is disabled. A valid landlord invitation is required.",
+//         code: "INVITATION_REQUIRED",
+//     });
+// });
 
 // ==========================================
 // APPLICATION ROUTES
 // ==========================================
 
 app.use("/api/notifications", notificationRoutes);
+
+app.use(
+    "/api/public/enquiries",
+    publicEnquiryLimiter,
+    publicEnquiryRoutes
+);
 
 app.use("/api/maintenance", maintenanceRoutes);
 
@@ -199,6 +218,8 @@ app.use("/api/landlord-invitations", landlordInvitationRoutes);
 app.use("/api/admin/landlord-invitations", adminLandlordInvitationRoutes);
 
 app.use("/api/admin/users", adminUserRoutes);
+app.use("/api/admin/enquiries", adminEnquiryRoutes);
+
 app.use("/api/properties", propertyRoutes);
 app.use("/api/audit-logs", auditRoutes);
 app.use("/api/manager-invitations", managerInvitationRoutes);
@@ -208,6 +229,7 @@ app.use("/api/tenant-invitations", tenantInvitationRoutes);
 app.use("/api/leases", leaseRoutes);
 
 app.use("/api/payments", paymentRoutes);
+app.use("/api/subscriptions", subscriptionRoutes);
 
 app.use("/api/tenant/financial", tenantFinancialRoutes);
 
@@ -305,6 +327,45 @@ cron.schedule("0 0 * * *", async () => {
 });
 
 console.log("Lease lifecycle scheduler initialized.");
+
+// ==========================================
+// M-PESA RECONCILIATION SCHEDULERS
+// ==========================================
+
+// Run rent reconciliation every minute.
+cron.schedule("* * * * *", async () => {
+    try {
+        await reconcileMpesaTransactions();
+
+    } catch (error) {
+        console.error(
+            "Scheduled rent M-Pesa reconciliation failed:",
+            error.message
+        );
+    }
+});
+
+console.log(
+    "Rent M-Pesa reconciliation scheduler initialized."
+);
+
+// Run subscription reconciliation independently every minute.
+cron.schedule("* * * * *", async () => {
+    try {
+        await reconcileSubscriptionMpesaPayments();
+
+    } catch (error) {
+        console.error(
+            "Scheduled subscription M-Pesa reconciliation failed:",
+            error.message
+        );
+    }
+});
+
+console.log(
+    "Subscription M-Pesa reconciliation scheduler initialized."
+);
+
 
 // ==========================================
 // START SERVER

@@ -4,6 +4,7 @@ const { z } = require("zod");
 
 const pool = require("../config/db");
 const requireAuth = require("../middleware/requireAuth");
+const requireApprovedLandlord = require("../middleware/requireApprovedLandlord");
 
 const router = express.Router();
 
@@ -85,6 +86,7 @@ async function getMaintenanceRequestAccess(
                 ON u.id = pm.manager_user_id
              WHERE pm.property_id = $1
                 AND pm.manager_user_id = $2
+                AND pm.status = 'approved'
                 AND pm.revoked_at IS NULL
                 AND u.is_active = TRUE`,
             [request.property_id, userId]
@@ -272,6 +274,7 @@ const settlementSchema = z.object({
 router.get(
     "/requests/:id/expenses",
     requireAuth,
+     requireApprovedLandlord,
     requireManagementRole,
     async (req, res) => {
         const idValidation = z.string()
@@ -385,6 +388,7 @@ router.get(
 router.post(
     "/expenses",
     requireAuth,
+    requireApprovedLandlord,
     async (req, res) => {
         const validation = createExpenseSchema.safeParse(
             req.body
@@ -510,6 +514,7 @@ router.post(
 router.patch(
     "/expenses/:id/review",
     requireAuth,
+    requireApprovedLandlord,
     async (req, res) => {
         if (req.session.role !== "landlord") {
             return res.status(403).json({
@@ -671,6 +676,7 @@ router.patch(
 router.patch(
     "/expenses/:id/settlement",
     requireAuth,
+    requireApprovedLandlord,
     async (req, res) => {
         if (req.session.role !== "landlord") {
             return res.status(403).json({

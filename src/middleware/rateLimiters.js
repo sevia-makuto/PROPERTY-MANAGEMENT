@@ -82,8 +82,6 @@ const registrationLimiter = rateLimit({
 // FORGOT PASSWORD RATE LIMITER
 // ==========================================
 
-// Maximum 3 requests per hour per IP address.
-
 const forgotPasswordLimiter = rateLimit({
     windowMs: 60 * 60 * 1000,
     limit: 3,
@@ -101,8 +99,6 @@ const forgotPasswordLimiter = rateLimit({
 // RESET PASSWORD RATE LIMITER
 // ==========================================
 
-// Maximum 5 requests per 15 minutes per IP address.
-
 const resetPasswordLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 5,
@@ -117,6 +113,24 @@ const resetPasswordLimiter = rateLimit({
 });
 
 // ==========================================
+// PUBLIC ENQUIRY RATE LIMITER
+// Maximum 5 submissions per hour per IP.
+// ==========================================
+
+const publicEnquiryLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 5,
+    standardHeaders: true,
+    legacyHeaders: false,
+
+    skip: (req) => req.method === "OPTIONS",
+
+    message: {
+        message: "Too many enquiries have been submitted. Please try again later.",
+    },
+});
+
+// ==========================================
 // EXPORT MIDDLEWARE
 // ==========================================
 
@@ -127,4 +141,5 @@ module.exports = {
     registrationLimiter,
     forgotPasswordLimiter,
     resetPasswordLimiter,
+    publicEnquiryLimiter,
 };

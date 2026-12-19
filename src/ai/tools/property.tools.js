@@ -99,6 +99,7 @@ async function executeGetMyProperties({
             JOIN users u
                 ON u.id = lp.user_id
             WHERE pm.manager_user_id = $1
+            AND pm.status = 'approved'
             AND pm.revoked_at IS NULL
             AND (
                 $2 = 'all'
@@ -197,6 +198,7 @@ async function getPropertyUnits(userContext, args = {}) {
                 ON pm.property_id = p.id
             WHERE p.id = $1
             AND pm.manager_user_id = $2
+            AND pm.status = 'approved'
             AND pm.revoked_at IS NULL
         `;
 

@@ -151,6 +151,7 @@ async function getTenantsByProperty(userContext, propertyId) {
                     FROM property_managers pm
                     WHERE pm.property_id = p.id
                     AND pm.manager_user_id = $3
+                    AND pm.status = 'approved'
                     AND pm.revoked_at IS NULL
                 )
             )

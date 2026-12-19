@@ -26,6 +26,43 @@ function formatTimestamp(timestamp) {
         hour12: true,
     }).format(new Date(timestamp));
 }
+async function hasActiveLandlordSubscription(client, landlordProfileId) {
+    const result = await client.query(
+        `
+        SELECT
+            is_grandfathered,
+            status,
+            (grace_ends_at > NOW()) AS grace_active
+        FROM subscriptions
+        WHERE landlord_id = $1
+        FOR UPDATE
+        `,
+        [landlordProfileId]
+    );
+
+    const subscription = result.rows[0];
+
+    if (!subscription) {
+        return false;
+    }
+
+    if (subscription.is_grandfathered) {
+        return subscription.status === "active";
+    }
+
+    if (subscription.status === "active") {
+        return true;
+    }
+
+    if (
+        subscription.status === "past_due" &&
+        subscription.grace_active
+    ) {
+        return true;
+    }
+
+    return false;
+}
 
 // ============================================================
 // CREATE LEASE
@@ -80,6 +117,45 @@ router.post(
 
             await client.query("BEGIN");
             transactionStarted = true;
+            // Check the property's landlord subscription.
+// Platform administrators bypass this requirement.
+
+if (req.session.role !== "platform_admin") {
+    const ownerResult = await client.query(
+        `
+        SELECT lp.id AS landlord_profile_id
+        FROM units un
+        JOIN properties p
+            ON p.id = un.property_id
+        JOIN landlord_profiles lp
+            ON lp.id = p.landlord_id
+        WHERE un.id = $1
+        FOR UPDATE OF lp
+        `,
+        [unit_id]
+    );
+
+    if (ownerResult.rows.length > 0) {
+        const landlordProfileId =
+            ownerResult.rows[0].landlord_profile_id;
+
+        const subscriptionAllowed =
+            await hasActiveLandlordSubscription(
+                client,
+                landlordProfileId
+            );
+
+        if (!subscriptionAllowed) {
+            await client.query("ROLLBACK");
+            transactionStarted = false;
+
+            return res.status(403).json({
+                code: "SUBSCRIPTION_REQUIRED",
+                message: "An active subscription is required to create leases. Please subscribe to continue.",
+            });
+        }
+    }
+}
 
             let propertyQuery;
             let propertyValues;
@@ -117,6 +193,7 @@ router.post(
                         ON u.property_id = p.id
                     WHERE u.id = $1
                     AND pm.manager_user_id = $2
+                    AND pm.status = 'approved'
                     AND pm.revoked_at IS NULL
                     FOR UPDATE OF p, u, pm
                 `;
@@ -429,6 +506,7 @@ router.get(
                                 FROM property_managers pm
                                 WHERE pm.property_id = p.id
                                 AND pm.manager_user_id = $2
+                                AND pm.status = 'approved'
                                 AND pm.revoked_at IS NULL
                             )
                         )
@@ -555,6 +633,7 @@ router.get(
                                 FROM property_managers pm
                                 WHERE pm.property_id = p.id
                                 AND pm.manager_user_id = $3
+                                AND pm.status = 'approved'
                                 AND pm.revoked_at IS NULL
                             )
                         )
@@ -772,6 +851,7 @@ router.get(
                             FROM property_managers pm
                             WHERE pm.property_id = p.id
                             AND pm.manager_user_id = $3
+                            AND pm.status = 'approved'
                             AND pm.revoked_at IS NULL
                         )
                     )
@@ -1095,6 +1175,45 @@ router.post(
 
             await client.query("BEGIN");
             transactionStarted = true;
+            // Check the property's landlord subscription.
+// Platform administrators bypass this requirement.
+
+if (req.session.role !== "platform_admin") {
+    const ownerResult = await client.query(
+        `
+        SELECT lp.id AS landlord_profile_id
+        FROM leases l
+        JOIN properties p
+            ON p.id = l.property_id
+        JOIN landlord_profiles lp
+            ON lp.id = p.landlord_id
+        WHERE l.id = $1
+        FOR UPDATE OF lp
+        `,
+        [previousLeaseId]
+    );
+
+    if (ownerResult.rows.length > 0) {
+        const landlordProfileId =
+            ownerResult.rows[0].landlord_profile_id;
+
+        const subscriptionAllowed =
+            await hasActiveLandlordSubscription(
+                client,
+                landlordProfileId
+            );
+
+        if (!subscriptionAllowed) {
+            await client.query("ROLLBACK");
+            transactionStarted = false;
+
+            return res.status(403).json({
+                code: "SUBSCRIPTION_REQUIRED",
+                message: "An active subscription is required to renew leases. Please subscribe to continue.",
+            });
+        }
+    }
+}
 
             const leaseResult = await client.query(
                 `

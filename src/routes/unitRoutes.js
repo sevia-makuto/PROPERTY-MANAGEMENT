@@ -26,6 +26,7 @@ const createUnitSchema = z.object({
         .optional(),
 });
 
+
 router.post(
     "/properties/:id/units",
     requireAuth,
@@ -57,57 +58,181 @@ router.post(
 
             await client.query("BEGIN");
 
-            let propertyQuery;
-            let propertyValues;
+            let landlordId = null;
 
+            // STEP 1: Verify property ownership and lock the records.
             if (req.session.role === "landlord") {
-                propertyQuery = `
-                    SELECT p.id
+                const propertyResult = await client.query(
+                    `
+                    SELECT
+                        p.id,
+                        p.landlord_id
                     FROM properties p
                     JOIN landlord_profiles lp
-                        ON p.landlord_id = lp.id
+                        ON lp.id = p.landlord_id
                     WHERE p.id = $1
-                    AND lp.user_id = $2
-                    AND p.is_active = true
-                    FOR UPDATE OF p
-                `;
+                      AND lp.user_id = $2
+                      AND p.is_active = true
+                    FOR UPDATE OF lp, p
+                    `,
+                    [propertyId, req.session.userId]
+                );
 
-                propertyValues = [propertyId, req.session.userId];
+                if (propertyResult.rowCount === 0) {
+                    await client.query("ROLLBACK");
 
+                    return res.status(404).json({
+                        message: "Property not found or inactive",
+                    });
+                }
+
+                landlordId = propertyResult.rows[0].landlord_id;
+
+                // STEP 2: Lock and retrieve the landlord subscription.
+                const subscriptionResult = await client.query(
+                    `
+                    SELECT
+                        s.id,
+                        s.status,
+                        s.is_grandfathered,
+                        s.custom_unit_limit,
+                        s.grace_ends_at,
+                        sp.name AS plan_name,
+                        sp.included_units,
+                        sp.is_custom
+                    FROM subscriptions s
+                    LEFT JOIN subscription_plans sp
+                        ON sp.id = s.plan_id
+                    WHERE s.landlord_id = $1
+                    FOR UPDATE OF s
+                    `,
+                    [landlordId]
+                );
+
+                if (subscriptionResult.rowCount === 0) {
+                    await client.query("ROLLBACK");
+
+                    return res.status(403).json({
+                        code: "SUBSCRIPTION_REQUIRED",
+                        message: "An active subscription is required to create units.",
+                    });
+                }
+
+                const subscription = subscriptionResult.rows[0];
+
+                // STEP 3: Grandfathered landlords are exempt from unit limits.
+                if (subscription.is_grandfathered) {
+                    if (subscription.status !== "active") {
+                        await client.query("ROLLBACK");
+
+                        return res.status(403).json({
+                            code: "SUBSCRIPTION_INACTIVE",
+                            message: "Your account subscription is inactive.",
+                        });
+                    }
+                } else {
+                    // STEP 4: Check whether the subscription permits operations.
+                    const isActive =
+                        subscription.status === "active";
+
+                    const isWithinGracePeriod =
+                        subscription.status === "past_due" &&
+                        subscription.grace_ends_at !== null &&
+                        new Date(subscription.grace_ends_at).getTime() >= Date.now();
+
+                    if (!isActive && !isWithinGracePeriod) {
+                        await client.query("ROLLBACK");
+
+                        return res.status(403).json({
+                            code: "SUBSCRIPTION_INACTIVE",
+                            message: "Your subscription is inactive or its grace period has expired. Please renew or upgrade your subscription.",
+                        });
+                    }
+
+                    // STEP 5: Determine the landlord's unit allowance.
+                    const unitLimit = subscription.is_custom
+                        ? subscription.custom_unit_limit
+                        : subscription.included_units;
+
+                    if (
+                        unitLimit === null ||
+                        unitLimit === undefined ||
+                        !Number.isInteger(Number(unitLimit)) ||
+                        Number(unitLimit) < 1
+                    ) {
+                        await client.query("ROLLBACK");
+
+                        return res.status(403).json({
+                            code: "SUBSCRIPTION_CONFIGURATION_ERROR",
+                            message: "Your subscription unit allowance has not been configured. Please contact Manageasy support.",
+                        });
+                    }
+
+                    // STEP 6: Count non-archived units across the entire portfolio.
+                    const usageResult = await client.query(
+                        `
+                        SELECT COUNT(u.id)::integer AS current_units
+                        FROM properties p
+                        JOIN units u
+                            ON u.property_id = p.id
+                        WHERE p.landlord_id = $1
+                          AND u.status <> 'archived'
+                        `,
+                        [landlordId]
+                    );
+
+                    const currentUnits = usageResult.rows[0].current_units;
+
+                    // STEP 7: Enforce the subscription limit.
+                    if (currentUnits >= Number(unitLimit)) {
+                        await client.query("ROLLBACK");
+
+                        return res.status(409).json({
+                            code: "UNIT_LIMIT_REACHED",
+                            message: "You have reached your subscription unit limit. Upgrade your subscription to create more units.",
+                            subscription: {
+                                plan: subscription.plan_name,
+                                included_units: Number(unitLimit),
+                                current_units: currentUnits,
+                                remaining_units: 0,
+                            },
+                        });
+                    }
+                }
             } else {
-                propertyQuery = `
+                // Platform administrators retain their existing oversight privileges.
+                const propertyResult = await client.query(
+                    `
                     SELECT id
                     FROM properties
                     WHERE id = $1
-                    AND is_active = true
+                      AND is_active = true
                     FOR UPDATE
-                `;
+                    `,
+                    [propertyId]
+                );
 
-                propertyValues = [propertyId];
+                if (propertyResult.rowCount === 0) {
+                    await client.query("ROLLBACK");
+
+                    return res.status(404).json({
+                        message: "Property not found or inactive",
+                    });
+                }
             }
 
-            const propertyResult = await client.query(
-                propertyQuery,
-                propertyValues
-            );
-
-            if (propertyResult.rows.length === 0) {
-                await client.query("ROLLBACK");
-
-                return res.status(404).json({
-                    message: "Property not found or inactive",
-                });
-            }
-
+            // STEP 8: Create the unit.
             const unitResult = await client.query(
-                `INSERT INTO units (
+                `
+                INSERT INTO units (
                     property_id,
                     unit_number,
                     monthly_rent,
                     description
                 )
                 VALUES ($1, $2, $3, $4)
-                RETURNING *`,
+                RETURNING *
+                `,
                 [
                     propertyId,
                     unit_number,
@@ -147,6 +272,7 @@ router.post(
         }
     }
 );
+
 
 
 router.get(
@@ -200,6 +326,7 @@ router.get(
                         ON pm.property_id = p.id
                     WHERE p.id = $1
                     AND pm.manager_user_id = $2
+                    AND pm.status = 'approved'
                     AND pm.revoked_at IS NULL
                 `;
 
@@ -434,6 +561,7 @@ router.get(
                         ON pm.property_id = p.id
                     WHERE u.id = $1
                     AND pm.manager_user_id = $2
+                    AND pm.status = 'approved'
                     AND pm.revoked_at IS NULL
                 `;
 
