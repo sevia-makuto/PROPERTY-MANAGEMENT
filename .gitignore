@@ -1,4 +1,10 @@
 .env
+.env.*
+!.env.example
 node_modules/
-# Private maintenance uploads
 private_uploads/
+
+# Database backups and dumps
+*.backup
+*.dump
+*.bak
