@@ -8,3 +8,6 @@ private_uploads/
 *.backup
 *.dump
 *.bak
+
+cookies.txt
+*.cookie

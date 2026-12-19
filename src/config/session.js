@@ -3,8 +3,10 @@ const session = require("express-session");
 const pgSession = require("connect-pg-simple")(session);
 const pool = require("./db");
 
+const isProduction = process.env.NODE_ENV === "production";
+
 if (!process.env.SESSION_SECRET) {
-    throw new Error("SESSION_SECRET is missing from .env");
+    throw new Error("SESSION_SECRET is missing");
 }
 
 const sessionMiddleware = session({
@@ -22,7 +24,7 @@ const sessionMiddleware = session({
 
     cookie: {
         httpOnly: true,
-        secure: false, // Local HTTP development only
+        secure: isProduction,
         sameSite: "lax",
         maxAge: 1000 * 60 * 60 * 24,
     },

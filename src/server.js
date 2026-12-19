@@ -85,7 +85,9 @@ const knowledgeRoutes = require("./knowledge/knowledge.routes");
 const aiRoutes = require("./ai/ai.routes");
 
 const app = express();
-
+if (process.env.NODE_ENV === "production") {
+    app.set("trust proxy", 1);
+}
 // ==========================================
 // SECURITY AND REQUEST LOGGING
 // ==========================================
